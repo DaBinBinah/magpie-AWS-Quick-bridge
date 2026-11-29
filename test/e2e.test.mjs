@@ -433,7 +433,7 @@ describe("a conversation over several requests", () => {
     expect(two.thread_id).toBe(one.thread_id)
     // the call left out the required path: the thread is told, with the result
     const note = `[Note from my agent: in your last reply, read_file: the required argument "path" is missing. Check each call's arguments against the tool's parameters before calling it again.]`
-    expect(two.text).toBe(`${note}\n\nTool result (call_id=${call.id}, name=read_file): # Title\n\n${_internal.toolbridge.TOOL_REMINDER}`)
+    expect(two.text).toBe(`${note}\n\nTool result (call_id=${call.id}, name=read_file): # Title\n\n${_internal.toolbridge.toolReminder("read_file(path*: string)")}`)
     // the thread keeps its instructions: they are not sent again
     expect(two.custom_prompt).toBeNull()
 
@@ -469,6 +469,33 @@ describe("a conversation over several requests", () => {
     const third = mock.state.turns.at(-1)
     expect(third).toMatchObject({ thread_id: mock.state.turns.at(-2).thread_id, text: `more\n\n${_internal.toolbridge.TOOL_REMINDER}` })
     expect(third.custom_prompt).toContain("<client_tool_protocol>")
+  })
+
+  test("an answer that writes of the call marker without a call has the description sent again next turn", async () => {
+    const h = { headers: { "x-aws-quick-conversation": "s7" } }
+    const hello = [system, { role: "user", content: "hello" }]
+    await post({ model: "smart", tools, messages: hello }, h)
+    mock.state.script = () => [
+      { type: "text_delta", payload: { delta: "You say I can write <client_tool_call>, but I see no client tools." } },
+      { type: "message_complete", payload: {} },
+      { type: "turn_completed", payload: {} },
+    ]
+    let messages = [...hello, { role: "assistant", content: "hi" }, { role: "user", content: "read D:\\sop.md" }]
+    let second
+    try {
+      second = await (await post({ model: "smart", tools, messages }, h)).json()
+    } finally {
+      mock.state.script = null
+    }
+    const two = mock.state.turns.at(-1)
+    expect(two.custom_prompt).toBeNull()
+    expect(two.text).toEndWith("My client tools (* marks a required argument): read_file(path*: string).]")
+    messages = [...messages, second.choices[0].message, { role: "user", content: "try again" }]
+    await post({ model: "smart", tools, messages }, h)
+    const three = mock.state.turns.at(-1)
+    expect(three.thread_id).toBe(two.thread_id)
+    expect(three.custom_prompt).toContain("<client_tool_protocol>")
+    expect(three.text).toBe(`try again\n\n${_internal.toolbridge.TOOL_REMINDER}`)
   })
 
   test("another conversation, or an edited history, starts a new thread", async () => {

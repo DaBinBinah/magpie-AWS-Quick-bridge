@@ -7,7 +7,7 @@ import { UPSTREAM_PROMPT_OVERRIDE, isSystemMessage, languageNote, lastUserText, 
 import * as files from "./files.mjs"
 import * as qbs from "./qbs.mjs"
 import { ThreadStore, digest, messageKey } from "./threads.mjs"
-import { BridgeStream, TOOL_DETAILS, TOOL_REMINDER, argumentProblems, buildToolBridgePrompt, parseClientToolCalls, parseToolChoice, requestedToolNames, toolSchemas } from "./toolbridge.mjs"
+import { BridgeStream, TOOL_DETAILS, TOOL_REMINDER, argumentProblems, buildToolBridgePrompt, parseClientToolCalls, parseToolChoice, requestedToolNames, toolIndex, toolReminder, toolSchemas } from "./toolbridge.mjs"
 import { UpstreamError, chat, frameBytes, sessionFromAuth, userMessage } from "./upstream.mjs"
 import { isGatewayProvider } from "./wire.mjs"
 
@@ -156,6 +156,7 @@ export function prepare(body, cfg, threadId, effort = "") {
     system,
     custom,
     tools: (detail) => (bridgePrompt ? tools(detail) : ""),
+    index: bridgePrompt ? toolIndex(body.tools, body.functions) : "",
     input: {
       prompt,
       model,
@@ -215,11 +216,13 @@ export async function compose(turn, { auth, cfg, session, thread, threadId, sign
   // the thread keeps the instructions it was given, in the form that
   // fitted: they go again only when the caller's own changed
   // with tools they go again every so many turns, and after an answer to
-  // tool results that called none: the model may have lost sight of them
+  // tool results that called none or one that wrote of the call marker
+  // without a call: the model may have lost sight of them
   const asked = digest(turn.input.systemPrompt)
   const due = turn.bridge && thread && (thread.drifted || (cfg.toolSpecEvery > 0 && thread.since + 1 >= cfg.toolSpecEvery))
   if (thread && thread.custom === asked && !due) input.systemPrompt = ""
   const instructed = input.systemPrompt !== ""
+  if (turn.bridge && !instructed) input.reminder = toolReminder(turn.index)
   if (!fits() && instructed) {
     // a short message is sent whole beside the instructions; a long one
     // gives way, and the instructions may take half of what can be sent
@@ -288,7 +291,9 @@ function afterTurn(turn, thread, composed, text) {
   const found = calls.flatMap((c) => argumentProblems(c, turn.schemas.get(c.name)).map((p) => `${c.name}: ${p}`))
   return {
     since: composed.instructed ? 0 : (thread?.since ?? 0) + 1,
-    drifted: !calls.length && fresh.some((m) => m?.role === "tool"),
+    // or one that speaks of the call marker without making a call: it has
+    // likely lost sight of the tools
+    drifted: !calls.length && (fresh.some((m) => m?.role === "tool") || /client_tool_call/i.test(text)),
     problems: found.length
       ? `[Note from my agent: in your last reply, ${found.join("; ")}. Check each call's arguments against the tool's parameters before calling it again.]`
       : "",

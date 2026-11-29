@@ -104,11 +104,11 @@ function signature(def, about) {
   return `- ${def.name}(${args.join(", ")})${text ? `: ${text.length > about ? text.slice(0, about) + "…" : text}` : ""}`
 }
 
-function names(defs) {
+function names(defs, max = NAMES_MAX) {
   let out = ""
   let listed = 0
   for (const def of defs) {
-    if (out.length + def.name.length > NAMES_MAX) break
+    if (out.length + def.name.length > max) break
     out += (out ? ", " : "") + def.name
     listed++
   }
@@ -153,6 +153,21 @@ export function buildToolBridgePrompt(tools, functions, mode, name, parallel, de
 // message of a turn with tools, where it reads them last.
 export const TOOL_REMINDER =
   '[Note from my agent: the files and the shell this is about are on my own machine. To reach them, write a client tool call as plain text, as my preferences describe: <client_tool_call>{"name":"TOOL_NAME","arguments":{...}}</client_tool_call>. Your built-in tools run on a remote service: they cannot see my machine, and a client tool called through them fails as an unknown tool.]'
+
+// On a long thread Amazon Quick may no longer show the model the tool
+// description it was given at the start: the note of a continued thread's
+// message names the tools too, with their arguments where they fit.
+const INDEX_MAX = 4000
+
+export function toolIndex(tools, functions) {
+  const defs = toolDefinitions(tools, functions)
+  const brief = defs.map((def) => signature(def, 0).slice(2)).join("; ")
+  return brief.length <= INDEX_MAX ? brief : names(defs, INDEX_MAX)
+}
+
+export function toolReminder(index) {
+  return index ? `${TOOL_REMINDER.slice(0, -1)} My client tools (* marks a required argument): ${index}.]` : TOOL_REMINDER
+}
 
 // The JSON value `text` opens with, read as a model writes it: a newline or
 // tab left raw inside a string is taken as escaped. `end` is where the value

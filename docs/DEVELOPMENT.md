@@ -21,7 +21,7 @@ magpie plugin options magpie-AWS-Quick-bridge '{"thinking_effort": "medium", "ti
 | `timezone` / `locale` | `UTC` / `en-US` | 发给上游的时区与语言 |
 | `request_timeout` | `5m` | 单次上游请求超时（`30s`、`5m`、`1h`，或秒数） |
 | `read_idle` | `2m` | Amazon Quick 这么久没有写出任何内容（文字、思考、工具事件、用量）就按超时结束这一轮；它对 ping 的应答、`keepalive`、状态和任务列表通知不算 |
-| `tool_spec_every` | `6` | 续接的线程每隔这么多轮重发一次完整的工具说明；`0` 不定期重发。模型回了工具结果却没调用工具时，下一轮总会重发 |
+| `tool_spec_every` | `6` | 续接的线程每隔这么多轮重发一次完整的工具说明；`0` 不定期重发。模型回了工具结果却没调用工具、或回复里提到 `client_tool_call` 却没调用时，下一轮总会重发。不重发的轮次，消息末尾的提醒里会列出全部工具名和参数（最多约 4 KB） |
 | `header_wait` | `10s` | 流式请求最多等这么久就先回应（之后的错误写在流里）；Amazon Quick 先有输出就立刻回应。`off` 表示一直等到有输出 |
 | `show_quick_tools` | `true` | Amazon Quick 自己运行的工具（联网搜索等）开始时，在思考内容里显示一行 `[Quick: 工具名]` |
 | `keep_sessions` | `false` | 对话进入 Amazon Quick 的聊天列表和记忆，而不是使用隐身线程（也可在供应商编辑页的插件选项里开关） |

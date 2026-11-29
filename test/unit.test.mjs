@@ -82,6 +82,22 @@ describe("messages", () => {
 })
 
 describe("tool bridge", () => {
+  test("the note of a continued thread names the tools, their arguments where they fit", () => {
+    const fn = (name, props = {}, required = []) => ({ type: "function", function: { name, description: "x".repeat(500), parameters: { type: "object", properties: props, required } } })
+    const few = [fn("exec_command", { cmd: { type: "string" }, workdir: { type: "string" } }, ["cmd"]), fn("apply_patch", { input: { type: "string" } }, ["input"])]
+    expect(toolbridge.toolIndex(few)).toBe("exec_command(cmd*: string, workdir: string); apply_patch(input*: string)")
+    expect(toolbridge.toolReminder(toolbridge.toolIndex(few))).toBe(
+      toolbridge.TOOL_REMINDER.slice(0, -1) + " My client tools (* marks a required argument): exec_command(cmd*: string, workdir: string); apply_patch(input*: string).]",
+    )
+    expect(toolbridge.toolReminder("")).toBe(toolbridge.TOOL_REMINDER)
+    const props = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`argument_${i}`, { type: "string" }]))
+    const many = Array.from({ length: 600 }, (_, i) => fn(`tool_${i}`, props))
+    const index = toolbridge.toolIndex(many)
+    expect(index).toStartWith("tool_0, tool_1, ")
+    expect(index).toMatch(/… and \d+ more$/)
+    expect(index.length).toBeLessThan(4100)
+  })
+
   const allowed = new Set(["get_weather"])
 
   test("markers become tool calls, unknown tools stay text", () => {
