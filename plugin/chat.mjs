@@ -285,7 +285,7 @@ export async function compose(turn, { auth, cfg, session, thread, threadId, sign
 // call, and what was wrong with the arguments of the calls it made.
 function afterTurn(turn, thread, composed, text) {
   if (!turn.bridge) return {}
-  let calls = parseClientToolCalls(text, turn.bridgeAllowed).replies
+  let calls = parseClientToolCalls(text, turn.bridgeAllowed, turn.schemas).replies
   if (!turn.parallel) calls = calls.slice(0, 1)
   const fresh = turn.convo.slice(thread ? thread.keys.length : 0)
   const found = calls.flatMap((c) => argumentProblems(c, turn.schemas.get(c.name)).map((p) => `${c.name}: ${p}`))
@@ -308,7 +308,7 @@ async function complete(turn, run) {
   let text = res.text
   let calls = []
   if (turn.bridge) {
-    ;({ text, replies: calls } = parseClientToolCalls(text, turn.bridgeAllowed))
+    ;({ text, replies: calls } = parseClientToolCalls(text, turn.bridgeAllowed, turn.schemas))
     if (!turn.parallel) calls = calls.slice(0, 1)
   }
   if (!text.trim() && !calls.length) return errorResponse(502, "upstream_error", "upstream returned no text or tool calls")
@@ -392,7 +392,7 @@ function stream(turn, run, abort, headerWaitMs = 0) {
     if (held) write(held)
     held = ""
   }
-  const bridge = turn.bridge ? new BridgeStream(turn.bridgeAllowed, text) : null
+  const bridge = turn.bridge ? new BridgeStream(turn.bridgeAllowed, text, turn.schemas) : null
 
   run((event) => {
     if (!event.text) return

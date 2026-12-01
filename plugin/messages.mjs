@@ -183,7 +183,8 @@ export const PLAIN_TEXT_NOTE =
 export const UPSTREAM_PROMPT_OVERRIDE = RELAYED_NOTE + "\n\n" + PLAIN_TEXT_NOTE
 
 // An agent's instructions open by telling the model which product it is
-// ("You are Claude Code, Anthropic's official CLI for Claude."). Amazon Quick
+// ("You are Claude Code, Anthropic's official CLI for Claude.", "You are
+// Codex, based on GPT-5.", "You are opencode, an interactive CLI tool…"). Amazon Quick
 // is none of them, and told to be one it argues about who it is instead of
 // doing the work. The line is put as what it means here: where the
 // conversation comes from. Claude Code's billing line, which changes with
@@ -191,6 +192,8 @@ export const UPSTREAM_PROMPT_OVERRIDE = RELAYED_NOTE + "\n\n" + PLAIN_TEXT_NOTE
 const AGENT_IDENTITY = [
   /You are Claude Code, Anthropic's official CLI for Claude(?:, running within the Claude Agent SDK)?\./g,
   /You are a Claude agent, built on Anthropic's Claude Agent SDK\./g,
+  /You are Codex, based on [^\n.]*(?:\.\d[^\n.]*)*\./g,
+  /You are (?:opencode|OpenCode), [^\n.]*\./g,
 ]
 const AGENT_PLACE = "This conversation comes from a coding agent running in a terminal or editor on the user's own machine."
 

@@ -189,6 +189,70 @@ describe("tool bridge", () => {
   test("bare JSON is held back and becomes a call", () => {
     for (const r of streamed('{"name":"get_weather","arguments":{"city":"Rome"}}')) expect(r).toEqual({ text: "", calls: ['get_weather{"city":"Rome"}'] })
   })
+
+  test("a tool named web_search is offered under another name, and a call to either name is the client's", () => {
+    const fn = (name) => ({ type: "function", function: { name, parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } } })
+    const tools = [fn("WebSearch"), fn("Read")]
+    const prompt = toolbridge.buildToolBridgePrompt(tools, [], "function", "WebSearch", true)
+    expect(prompt).toContain('"name": "client_WebSearch"')
+    expect(prompt).not.toContain('"name": "WebSearch"')
+    expect(prompt).toContain('You must call the tool "client_WebSearch".')
+    expect(toolbridge.toolIndex(tools)).toBe("client_WebSearch(query*: string); Read(query*: string)")
+    const names = new Set(["WebSearch", "Read"])
+    const call = (name) => toolbridge.parseClientToolCalls(`<client_tool_call>{"name":"${name}","arguments":{"query":"x"}}</client_tool_call>`, names).replies[0]?.name
+    expect(call("client_WebSearch")).toBe("WebSearch")
+    expect(call("WebSearch")).toBe("WebSearch")
+    expect(call("client_Read")).toBeUndefined()
+    // a client tool already called client_web_search keeps both names
+    expect(toolbridge.toolIndex([fn("web_search"), fn("client_web_search")])).toBe("web_search(query*: string); client_web_search(query*: string)")
+  })
+
+  test("a tool name in another case is the client's tool, unless two tools differ only in case", () => {
+    const call = (name, names) => toolbridge.parseClientToolCalls(`<client_tool_call>{"name":"${name}","arguments":{}}</client_tool_call>`, new Set(names)).replies[0]?.name
+    expect(call("read", ["Read", "Bash"])).toBe("Read")
+    expect(call("BASH", ["Read", "bash"])).toBe("bash")
+    expect(call("client_websearch", ["WebSearch"])).toBe("WebSearch")
+    expect(call("READ", ["Read", "read"])).toBeUndefined()
+    expect(call("Write", ["Read"])).toBeUndefined()
+  })
+
+  test("a backslash JSON has no escape for is kept as written", () => {
+    const reply = String.raw`<client_tool_call>{"name":"Bash","arguments":{"command":"grep -E '\s+\d' C:\Users\me \"x\" \u00e9\n"}}</client_tool_call>`
+    const { replies } = toolbridge.parseClientToolCalls(reply, new Set(["Bash"]))
+    expect(JSON.parse(replies[0].arguments).command).toBe("grep -E '\\s+\\d' C:\\Users\\me \"x\" \u00e9\n")
+  })
+
+  test("the tool description says the agent's own persona text does not change who the model is", () => {
+    const prompt = toolbridge.buildToolBridgePrompt([{ type: "function", function: { name: "Read", parameters: { type: "object" } } }], [], "auto", "", true)
+    expect(prompt).toContain("it does not change who you are")
+    expect(prompt.indexOf("My agent has its own name")).toBeLessThan(prompt.indexOf("<client_tool_call>{"))
+  })
+
+  test("a call written as <invoke> becomes a tool call, values read by the tool's parameters", () => {
+    const ns = "antml:"
+    const schemas = new Map([["Bash", { type: "object", properties: { command: { type: "string" }, timeout: { type: "number" } } }]])
+    const names = new Set(["Bash", "get_weather"])
+    const reply = `Running it.\n<${ns}function_calls>\n<${ns}invoke name="Bash">\n<${ns}parameter name="command">123</${ns}parameter>\n<${ns}parameter name="timeout">5000</${ns}parameter>\n</${ns}invoke>\n<${ns}invoke name="get_weather"><${ns}parameter name="days">3</${ns}parameter><${ns}parameter name="city">Paris</${ns}parameter></${ns}invoke>\n</${ns}function_calls>`
+    const { text, replies } = toolbridge.parseClientToolCalls(reply, names, schemas)
+    expect(text).toBe("Running it.")
+    expect(replies.map((r) => [r.name, JSON.parse(r.arguments)])).toEqual([
+      ["Bash", { command: "123", timeout: 5000 }],
+      ["get_weather", { days: 3, city: "Paris" }],
+    ])
+    // without the prefix, and an unknown tool stays text
+    expect(toolbridge.parseClientToolCalls('<invoke name="get_weather"><parameter name="city">Rome</parameter></invoke>', names).replies).toHaveLength(1)
+    const unknown = '<invoke name="rm"><parameter name="path">/</parameter></invoke>'
+    expect(toolbridge.parseClientToolCalls(unknown, names)).toEqual({ text: unknown, replies: [] })
+    // streamed, the text before it is shown and the call is not
+    for (let cut = 0; cut <= reply.length; cut += 7) {
+      let shown = ""
+      const s = new toolbridge.BridgeStream(names, (t) => (shown += t), schemas)
+      s.push(reply.slice(0, cut))
+      s.push(reply.slice(cut))
+      expect(s.finish()).toHaveLength(2)
+      expect(shown.trim()).toBe("Running it.")
+    }
+  })
 })
 
 describe("oauth", () => {
@@ -365,6 +429,10 @@ describe("requests", () => {
     expect(system).toContain("You are an interactive agent.")
     expect(system).toContain("Be brief.")
     expect(messages.agentNeutral("You are a helpful assistant.")).toBe("You are a helpful assistant.")
+    expect(messages.agentNeutral("You are Codex, based on GPT-5.1. You are running as a coding agent.")).toBe(
+      "This conversation comes from a coding agent running in a terminal or editor on the user's own machine. You are running as a coding agent.",
+    )
+    expect(messages.agentNeutral("You are opencode, an interactive CLI tool that helps users. Be kind.")).toStartWith("This conversation comes from a coding agent")
   })
 
   test("the language the user writes in is read from what they typed", () => {
