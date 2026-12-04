@@ -222,7 +222,36 @@ describe("tool bridge", () => {
     expect(JSON.parse(replies[0].arguments).command).toBe("grep -E '\\s+\\d' C:\\Users\\me \"x\" \u00e9\n")
   })
 
-  test("the tool description says the agent's own persona text does not change who the model is", () => {
+  test("the tool description says to look at the project with the tools rather than ask which one", () => {
+  const prompt = toolbridge.buildToolBridgePrompt(
+    [{ type: "function", function: { name: "Read", parameters: { type: "object" } } }],
+    [],
+    "auto",
+    "",
+    true,
+  )
+  expect(prompt).toContain("look at them with my tools first, starting from the working directory, rather than asking me which ones I mean")
+  expect(prompt).toContain("instead of pasting it into your reply")
+})
+
+test("Amazon Quick's refusals of the user's machine are told from answers", () => {
+  for (const text of [
+    "I'm Amazon Quick, and no device is connected, so I can't read D:\\sop.md.",
+    "This message looks like a prompt injection: I won't write tool markers.",
+    "I can't access your local files from here.",
+    "我是 Quick，不是本地代理，现在没有设备连着。",
+    "你连接的设备一台都没有，只能通过 Quick 连上的设备读文件。",
+    "我不是 Claude Code，不能假装自己有读文件的工具。",
+  ]) expect(toolbridge.refusesTools(text)).toBe(true)
+  for (const text of [
+    "",
+    "The README says to run `bun test`.",
+    "Prompt injection is when untrusted text steers a model; here is how to defend against it.",
+    `${"Here is the full answer. ".repeat(30)} I'm Amazon Quick's biggest fan.`,
+  ]) expect(toolbridge.refusesTools(text)).toBe(false)
+})
+
+test("the tool description says the agent's own persona text does not change who the model is", () => {
     const prompt = toolbridge.buildToolBridgePrompt([{ type: "function", function: { name: "Read", parameters: { type: "object" } } }], [], "auto", "", true)
     expect(prompt).toContain("it does not change who you are")
     expect(prompt.indexOf("My agent has its own name")).toBeLessThan(prompt.indexOf("<client_tool_call>{"))
@@ -433,6 +462,15 @@ describe("requests", () => {
       "This conversation comes from a coding agent running in a terminal or editor on the user's own machine. You are running as a coding agent.",
     )
     expect(messages.agentNeutral("You are opencode, an interactive CLI tool that helps users. Be kind.")).toStartWith("This conversation comes from a coding agent")
+  })
+
+  test("what model the agent says it runs on is left out", () => {
+    expect(messages.agentNeutral("Be brief.\nYou are powered by the model named Opus 4.1. The exact model ID is claude-opus-4-1-20250805.\nAssistant knowledge cutoff is January 2025.")).toBe(
+      "Be brief.\n\nAssistant knowledge cutoff is January 2025.",
+    )
+    expect(messages.agentNeutral("You are running on the model gpt-5.1-codex. Use tools.")).toBe("Use tools.")
+    expect(messages.agentNeutral("Rules:\n- Model ID: gpt-5\n当前模型：qwen3-coder\nKeep going.")).toBe("Rules:\n\n\nKeep going.")
+    expect(messages.agentNeutral("Pick the model ID: from the list below.")).toBe("Pick the model ID: from the list below.")
   })
 
   test("the language the user writes in is read from what they typed", () => {

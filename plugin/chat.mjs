@@ -7,7 +7,7 @@ import { UPSTREAM_PROMPT_OVERRIDE, isSystemMessage, languageNote, lastUserText, 
 import * as files from "./files.mjs"
 import * as qbs from "./qbs.mjs"
 import { ThreadStore, digest, messageKey } from "./threads.mjs"
-import { BridgeStream, TOOL_DETAILS, TOOL_REMINDER, argumentProblems, buildToolBridgePrompt, parseClientToolCalls, parseToolChoice, requestedToolNames, toolIndex, toolReminder, toolSchemas } from "./toolbridge.mjs"
+import { BridgeStream, TOOL_DETAILS, TOOL_REMINDER, argumentProblems, buildToolBridgePrompt, parseClientToolCalls, parseToolChoice, refusesTools, requestedToolNames, toolIndex, toolReminder, toolSchemas } from "./toolbridge.mjs"
 import { UpstreamError, chat, frameBytes, sessionFromAuth, userMessage } from "./upstream.mjs"
 import { isGatewayProvider } from "./wire.mjs"
 
@@ -291,9 +291,9 @@ function afterTurn(turn, thread, composed, text) {
   const found = calls.flatMap((c) => argumentProblems(c, turn.schemas.get(c.name)).map((p) => `${c.name}: ${p}`))
   return {
     since: composed.instructed ? 0 : (thread?.since ?? 0) + 1,
-    // or one that speaks of the call marker without making a call: it has
-    // likely lost sight of the tools
-    drifted: !calls.length && (fresh.some((m) => m?.role === "tool") || /client_tool_call/i.test(text)),
+    // or one that speaks of the call marker, or refuses as Amazon Quick,
+    // without making a call: it has likely lost sight of the tools
+    drifted: !calls.length && (fresh.some((m) => m?.role === "tool") || /client_tool_call/i.test(text) || refusesTools(text)),
     problems: found.length
       ? `[Note from my agent: in your last reply, ${found.join("; ")}. Check each call's arguments against the tool's parameters before calling it again.]`
       : "",

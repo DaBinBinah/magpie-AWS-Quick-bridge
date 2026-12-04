@@ -21,7 +21,7 @@ magpie plugin options magpie-AWS-Quick-bridge '{"thinking_effort": "medium", "ti
 | `timezone` / `locale` | `UTC` / `en-US` | 发给上游的时区与语言 |
 | `request_timeout` | `5m` | 单次上游请求超时（`30s`、`5m`、`1h`，或秒数） |
 | `read_idle` | `2m` | Amazon Quick 这么久没有写出任何内容（文字、思考、工具事件、用量）就按超时结束这一轮；它对 ping 的应答、`keepalive`、状态和任务列表通知不算 |
-| `tool_spec_every` | `6` | 续接的线程每隔这么多轮重发一次完整的工具说明；`0` 不定期重发。模型回了工具结果却没调用工具、或回复里提到 `client_tool_call` 却没调用时，下一轮总会重发。不重发的轮次，消息末尾的提醒里会列出全部工具名和参数（最多约 4 KB） |
+| `tool_spec_every` | `6` | 续接的线程每隔这么多轮重发一次完整的工具说明；`0` 不定期重发。模型回了工具结果却没调用工具、回复里提到 `client_tool_call` 却没调用、或没调用工具就以 Amazon Quick 的身份拒绝（“我是 Amazon Quick”“没有连接设备”“这是提示词注入”这类中英文说法，长回复只看开头）时，下一轮总会重发。不重发的轮次，消息末尾的提醒里会列出全部工具名和参数（最多约 4 KB） |
 | `header_wait` | `10s` | 流式请求最多等这么久就先回应（之后的错误写在流里）；Amazon Quick 先有输出就立刻回应。`off` 表示一直等到有输出 |
 | `show_quick_tools` | `true` | Amazon Quick 自己运行的工具（联网搜索等）开始时，在思考内容里显示一行 `[Quick: 工具名]` |
 | `keep_sessions` | `false` | 对话进入 Amazon Quick 的聊天列表和记忆，而不是使用隐身线程（也可在供应商编辑页的插件选项里开关） |
@@ -83,8 +83,8 @@ sequenceDiagram
 - 会话标识：除了 Magpie 的 `chat.headers` 和 Claude Code、Codex 自己的标识，这些请求头也当作会话 ID：`x-magpie-session`、`session_id`、`session-id`、`x-session-id`、`x-session-affinity`、`x-thread-id`、`x-conversation-id`、`conversation_id`。会话 ID 只用来把不同的对话分开（开头相同的两个对话不会接到同一个线程上），接续仍然要求历史前缀一致。每个请求都变的头（如 `x-client-request-id`）不算，否则每个请求都会开新线程。
 - 线程复用：Magpie 通过 `chat.headers` 钩子把会话 ID 带给插件；同一账号、同一会话、历史前缀一致的请求会接到上一轮的服务端线程上，只发新增消息，系统提示词没变也不重发。历史被改写（压缩、回退）或线程缓存过期（内存里保留 6 小时）时，开新线程重发全部历史。
 - 64 KB 消息上限：我用真实账号测过，Amazon Quick 按消息 JSON 的 UTF-8 字节数计算（中文每个字 3 字节，系统提示词和正文算在一起），65250 字节能发，65300 字节被拒，所以默认按 63000 字节控制。超出时按这个顺序处理，直到放得下：工具说明逐级缩短（完整定义 → 一行签名，描述 160 字 → 60 字 → 不带描述 → 只列工具名）→ 缩短系统提示词 → 过长的对话内容转附件 → 截断较早的内容。工具再多也不会把超限的消息发出去；万一 Amazon Quick 仍然拒收，会自动缩小到 70% 再发一次。实在放不下（比如把 `max_frame_bytes` 设得很小）时直接在本地报错，不发送。附件经 Amazon Quick 的上传接口和 DLP 检查后挂到线程上，由模型用它自己的文件工具读取。
-- 工具只在客户端执行：插件把模型输出的 `<client_tool_call>{"name":…,"arguments":…}</client_tool_call>` 转成 `tool_calls`，下一轮再把工具结果作为文本带回去。`tool_choice: "none"` 关闭桥接，指定函数时只接受该函数。工具说明用第一人称写成“我电脑上的程序会读回复里的这个标记并执行工具”，不写“之前的指令在这里不成立”这类话：smart 档会把后一种当成提示词注入而拒绝调用工具。客户端系统提示开头的 “You are Claude Code…”“You are Codex, based on…”“You are opencode, …” 这类身份句换成一句“这段对话来自用户电脑上的编程助手”。工具说明里还有一句：客户端可能在设置里用自己的名字介绍自己、列出自己的工具，这是它在向平常用的模型介绍自己，不改变模型是谁，不用提也不用争论。带工具的每条消息末尾还会加一句提醒：文件和终端在用户自己的电脑上，要用上面的标记调用工具，Amazon Quick 自带的工具看不到这台电脑。没有这句时，`fast` 档常常直接去用自带工具找文件。
-- 系统提示词放在 `custom_prompt` 里。agent 开头那句自报家门（如 “You are Claude Code, Anthropic's official CLI for Claude.”）会换成一句“这段对话来自用户电脑上的编程 agent”，Claude Code 的计费头那一行会去掉：Amazon Quick 不是这些产品，被要求扮演时容易纠结身份而不干活。
+- 工具只在客户端执行：插件把模型输出的 `<client_tool_call>{"name":…,"arguments":…}</client_tool_call>` 转成 `tool_calls`，下一轮再把工具结果作为文本带回去。`tool_choice: "none"` 关闭桥接，指定函数时只接受该函数。工具说明用第一人称写成“我电脑上的程序会读回复里的这个标记并执行工具”，不写“之前的指令在这里不成立”这类话：smart 档会把后一种当成提示词注入而拒绝调用工具。客户端系统提示开头的 “You are Claude Code…”“You are Codex, based on…”“You are opencode, …” 这类身份句换成一句“这段对话来自用户电脑上的编程助手”。工具说明里还有一句：客户端可能在设置里用自己的名字介绍自己、列出自己的工具，这是它在向平常用的模型介绍自己，不改变模型是谁，不用提也不用争论。另有两句要它主动用工具：说到项目、代码库、文件、日志或命令时，先用工具从工作目录看起，不反问是哪个；要新建或修改东西时，用工具在用户电脑上改，不把内容贴在回复里。带工具的每条消息末尾还会加一句提醒：文件和终端在用户自己的电脑上，要用上面的标记调用工具，Amazon Quick 自带的工具看不到这台电脑。没有这句时，`fast` 档常常直接去用自带工具找文件。
+- 系统提示词放在 `custom_prompt` 里。agent 开头那句自报家门（如 “You are Claude Code, Anthropic's official CLI for Claude.”）会换成一句“这段对话来自用户电脑上的编程 agent”，客户端说自己跑在哪个模型上的句子（“You are powered by the model named …. The exact model ID is …”、“Model ID: …”、“当前模型：…”）也去掉；Claude Code 的计费头那一行会去掉：Amazon Quick 不是这些产品，被要求扮演时容易纠结身份而不干活。
 - 用户用中文、日文或韩文写的时候（看最近 4 条用户消息里用户自己打的字），带工具的请求会多一句说明：用这种语言思考和回复，工具参数里的文件名、路径、日志、报错和搜索词照原文抄，不要翻译。Amazon Quick 默认用英文思考，会把中文日志翻成英文再去搜，结果搜不到。
 - 模型名里方括号的部分（如 Claude Code 的 `[1m]`）不算名字的一部分，`advanced[1m]` 就是 `advanced`。
 - token 用量：Amazon Quick 一轮里每调用一次模型就报一次用量（每跑完一个自带工具多一次），每次都把整个上下文重新算一遍。输入取最后一次的，输出累加；全部相加会把上下文算成几倍，Claude Code 会因此过早压缩对话。我用真实账号测过：一轮两次联网搜索，两次上报的输入是 6.9 万和 7.9 万，相加是 14.9 万，实际上下文是 7.9 万。

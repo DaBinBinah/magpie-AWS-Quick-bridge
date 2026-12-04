@@ -195,6 +195,15 @@ const AGENT_IDENTITY = [
   /You are Codex, based on [^\n.]*(?:\.\d[^\n.]*)*\./g,
   /You are (?:opencode|OpenCode), [^\n.]*\./g,
 ]
+// What model the agent says it runs on ("You are powered by the model named
+// Opus 4.1. The exact model ID is claude-opus-4-1-…", "Model ID: gpt-5"):
+// not the model here, and as untrue for it as the agent's name.
+const MODEL_CLAIM = [
+  /You are powered by the model(?: named)?\b[^\n]*?\.(?=\s|$)(?:[ \t]*The exact model ID is\b[^\n]*?\.(?=\s|$))?[ \t]*/g,
+  /You are (?:running on|currently using|backed by) (?:the )?model\b[^\n]*?\.(?=\s|$)[ \t]*/g,
+  /^[ \t]*(?:[-*][ \t]*)?(?:(?:Current|Active|Running|Underlying) model|Model (?:ID|name))[ \t]*[:=][ \t]*["'`]?[\w.:/()\[\]-]{2,64}["'`]?[ \t]*\.?[ \t]*$/gim,
+  /^[ \t]*(?:[-*][ \t]*)?(?:当前(?:使用的)?模型|底层模型|模型\s*ID)[ \t]*(?:是|为|[:：=])[ \t]*["'`“]?[\w.:/()\[\]-]{2,64}["'`”]?[ \t]*[。.]?[ \t]*$/gm,
+]
 const AGENT_PLACE = "This conversation comes from a coding agent running in a terminal or editor on the user's own machine."
 
 export function agentNeutral(text) {
@@ -203,6 +212,7 @@ export function agentNeutral(text) {
     .filter((line) => !line.startsWith("x-anthropic-billing-header:"))
     .join("\n")
   for (const re of AGENT_IDENTITY) out = out.replace(re, AGENT_PLACE)
+  for (const re of MODEL_CLAIM) out = out.replace(re, "")
   return out.trim()
 }
 

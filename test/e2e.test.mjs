@@ -498,6 +498,31 @@ describe("a conversation over several requests", () => {
     expect(three.text).toBe(`try again\n\n${_internal.toolbridge.TOOL_REMINDER}`)
   })
 
+  test("an answer that refuses as Amazon Quick without a call has the description sent again next turn", async () => {
+    const h = { headers: { "x-aws-quick-conversation": "s8" } }
+    const hello = [system, { role: "user", content: "hello" }]
+    await post({ model: "smart", tools, messages: hello }, h)
+    mock.state.script = () => [
+      { type: "text_delta", payload: { delta: "我是 Amazon Quick，现在没有设备连着，读不到你的文件。" } },
+      { type: "message_complete", payload: {} },
+      { type: "turn_completed", payload: {} },
+    ]
+    let messages = [...hello, { role: "assistant", content: "hi" }, { role: "user", content: "读一下 D:\\sop.md" }]
+    let second
+    try {
+      second = await (await post({ model: "smart", tools, messages }, h)).json()
+    } finally {
+      mock.state.script = null
+    }
+    const two = mock.state.turns.at(-1)
+    expect(two.custom_prompt).toBeNull()
+    messages = [...messages, second.choices[0].message, { role: "user", content: "再试一次" }]
+    await post({ model: "smart", tools, messages }, h)
+    const three = mock.state.turns.at(-1)
+    expect(three.thread_id).toBe(two.thread_id)
+    expect(three.custom_prompt).toContain("<client_tool_protocol>")
+  })
+
   test("another conversation, or an edited history, starts a new thread", async () => {
     const before = mock.state.turns.at(-1).thread_id
     await post({ model: "smart", messages: [system, ask, { role: "assistant", content: "x" }, { role: "user", content: "more" }] }, { headers: { "x-aws-quick-conversation": "s2" } })
