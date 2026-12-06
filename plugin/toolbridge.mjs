@@ -24,9 +24,10 @@ function toolDefinitions(tools, functions) {
 
 // With its own web search off, Amazon Quick tells the model not to use a
 // tool named web_search, and it then leaves a client tool of that name
-// alone: such a tool is offered under another name, and a call to either
-// name is the client's tool.
-const SEARCH_NAME = /^web[_-]?search$/i
+// alone. Its own Write saves into its remote workspace, and a client Write
+// is taken for it. Such a tool is offered under another name, and a call to
+// either name is the client's tool.
+const SEARCH_NAME = /^(?:web[_-]?search|write)$/i
 export const offeredName = (name, taken = new Set()) => (SEARCH_NAME.test(name) && !taken.has(`client_${name}`) ? `client_${name}` : name)
 
 // A model may write a tool's name in another case ("read" for "Read"): the
@@ -166,6 +167,7 @@ export function buildToolBridgePrompt(tools, functions, mode, name, parallel, de
     "My agent has its own name and may describe itself in its setup text (for example \"You are <app name>…\" and its list of tools). That is the app describing itself to the model it usually runs with: it does not change who you are, and there is no need to mention or discuss it. Just help me with my request, using the tools above where needed.",
     "When I ask about my project, codebase, repository, files, logs or commands, even briefly (\"read the codebase\", \"check the repo\"), look at them with my tools first, starting from the working directory, rather than asking me which ones I mean. When I ask you to create or change something (a file, a page, a script), do it on my machine with my tools instead of pasting it into your reply.",
     "The files, the shell and the working directory I ask about are on my machine. Your built-in tools (reading files, running code, search and the like) run on a remote service and cannot see it: for anything on my machine, use my tools above.",
+    "A file your built-in tools write (Write, file_write and the like) is saved on that remote service, not on my machine: to create or change a file of mine, use my tools. If none of my tools can write it, say so; do not put it in your workspace or a session tab instead.",
     "To use one, write the marker as plain text, one per call and nothing else in that reply:",
     '<client_tool_call>{"name":"TOOL_NAME","arguments":{...}}</client_tool_call>',
     "Do not put it in a Markdown fence. Once you have what you need, answer me in plain text as usual.",
@@ -302,37 +304,48 @@ function repliesFrom(envelopes, allowed) {
   return out
 }
 
-// Removes valid markers from text and returns the remaining assistant text.
-// Markers naming unknown tools leave the text untouched.
-export function extractToolCalls(text, allowed) {
-  if (!allowed?.size) return { text, replies: [] }
+// A model may also call a tool as it was trained to on other services,
+// <tool_call>{"name":...,"arguments":...}</tool_call>, with the same JSON.
+export const PLAIN_OPEN = "<tool_call>"
+const PLAIN_CLOSE = "</tool_call>"
+
+function markerCalls(text, allowed, open, close) {
   let clean = ""
   let rest = text
   const replies = []
   for (;;) {
-    const start = rest.indexOf(TOOL_OPEN)
+    const start = rest.indexOf(open)
     if (start < 0) break
-    const end = rest.indexOf(TOOL_CLOSE, start + TOOL_OPEN.length)
+    const end = rest.indexOf(close, start + open.length)
     if (end < 0) {
       // the closing marker is missing, as when the reply ran out of room:
       // a whole call before it still counts
-      const open = rest.slice(start + TOOL_OPEN.length)
-      const found = leadingJson(open)
+      const body = rest.slice(start + open.length)
+      const found = leadingJson(body)
       const calls = found ? repliesFrom(envelopesOf(found.value), allowed) : []
       if (calls.length) {
         clean += rest.slice(0, start)
         replies.push(...calls)
-        const after = open.slice(found.end)
-        rest = after.trim() && TOOL_CLOSE.startsWith(after.trim()) ? "" : after
+        const after = body.slice(found.end)
+        rest = after.trim() && close.startsWith(after.trim()) ? "" : after
       }
       break
     }
     clean += rest.slice(0, start)
-    replies.push(...repliesFrom(parseEnvelopes(rest.slice(start + TOOL_OPEN.length, end)), allowed))
-    rest = rest.slice(end + TOOL_CLOSE.length)
+    replies.push(...repliesFrom(parseEnvelopes(rest.slice(start + open.length, end)), allowed))
+    rest = rest.slice(end + close.length)
   }
   if (!replies.length) return { text, replies: [] }
   return { text: (clean + rest).trim(), replies }
+}
+
+// Removes valid markers from text and returns the remaining assistant text.
+// Markers naming unknown tools leave the text untouched.
+export function extractToolCalls(text, allowed) {
+  if (!allowed?.size) return { text, replies: [] }
+  const marked = markerCalls(text, allowed, TOOL_OPEN, TOOL_CLOSE)
+  const plain = markerCalls(marked.text, allowed, PLAIN_OPEN, PLAIN_CLOSE)
+  return plain.replies.length ? { text: plain.text, replies: [...marked.replies, ...plain.replies] } : marked
 }
 
 // On a long thread a Claude model may call a tool the way it is trained to,
@@ -402,7 +415,7 @@ export function parseClientToolCalls(text, allowed, schemas) {
   return marked.replies.length ? marked : extractBareToolCall(text, allowed)
 }
 
-const OPENERS = [TOOL_OPEN, ...INVOKE_OPENERS]
+const OPENERS = [TOOL_OPEN, PLAIN_OPEN, ...INVOKE_OPENERS]
 const OPEN_MAX = Math.max(...OPENERS.map((o) => o.length))
 
 // Streams assistant text while a tool-bridge turn is still running. Text is

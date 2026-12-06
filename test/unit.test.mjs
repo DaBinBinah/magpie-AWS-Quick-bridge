@@ -207,6 +207,38 @@ describe("tool bridge", () => {
     expect(toolbridge.toolIndex([fn("web_search"), fn("client_web_search")])).toBe("web_search(query*: string); client_web_search(query*: string)")
   })
 
+  test("a tool named Write is offered as client_Write, and the description says Quick's own writes stay remote", () => {
+    const fn = (name) => ({ type: "function", function: { name, parameters: { type: "object", properties: { file_path: { type: "string" } } } } })
+    const prompt = toolbridge.buildToolBridgePrompt([fn("Write"), fn("Read")], [], "auto", "", true)
+    expect(prompt).toContain('"name": "client_Write"')
+    expect(prompt).toContain("do not put it in your workspace or a session tab instead")
+    expect(toolbridge.toolIndex([fn("write"), fn("read")])).toBe("client_write(file_path: string); read(file_path: string)")
+    const call = (name, names) => toolbridge.parseClientToolCalls(`<client_tool_call>{"name":"${name}","arguments":{"file_path":"/a"}}</client_tool_call>`, new Set(names)).replies[0]?.name
+    expect(call("client_Write", ["Write", "Read"])).toBe("Write")
+    expect(call("Write", ["Write", "Read"])).toBe("Write")
+    expect(call("client_write", ["write"])).toBe("write")
+  })
+
+  test("a call written as <tool_call> becomes a tool call, streamed or not", () => {
+    const names = new Set(["Read", "Bash"])
+    const one = toolbridge.parseClientToolCalls('Let me look.\n<tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>', names)
+    expect(one).toMatchObject({ text: "Let me look.", replies: [{ name: "Read", arguments: '{"file_path":"/a"}' }] })
+    const two = toolbridge.parseClientToolCalls('<tool_call>\n{"name": "Bash", "arguments": {"command": "ls"}}\n</tool_call>\n<tool_call>{"name":"read","arguments":{"file_path":"/b"}}', names)
+    expect(two.replies.map((r) => r.name)).toEqual(["Bash", "Read"])
+    expect(two.text).toBe("")
+    const unknown = '<tool_call>{"name":"rm","arguments":{}}</tool_call>'
+    expect(toolbridge.parseClientToolCalls(unknown, names)).toEqual({ text: unknown, replies: [] })
+    const reply = 'Sure.\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>'
+    for (let cut = 0; cut <= reply.length; cut++) {
+      let text = ""
+      const s = new toolbridge.BridgeStream(names, (t) => (text += t))
+      s.push(reply.slice(0, cut))
+      s.push(reply.slice(cut))
+      const calls = s.finish()
+      expect({ text: text.trim(), calls: calls.map((c) => c.name) }).toEqual({ text: "Sure.", calls: ["Bash"] })
+    }
+  })
+
   test("a tool name in another case is the client's tool, unless two tools differ only in case", () => {
     const call = (name, names) => toolbridge.parseClientToolCalls(`<client_tool_call>{"name":"${name}","arguments":{}}</client_tool_call>`, new Set(names)).replies[0]?.name
     expect(call("read", ["Read", "Bash"])).toBe("Read")

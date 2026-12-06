@@ -464,8 +464,11 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
     })
   const account = `${auth?.tenantUrl}|${auth?.accountId}`
   const keys = turn.convo.map(messageKey)
+  // a request without tools (a title, a check on whether the task is done)
+  // is a side request: it does not take the thread of the turns with tools
+  const lane = turn.allowed.size ? "tools" : "plain"
   const attempt = async (thread) => {
-    const threadId = thread?.id ?? uuid()
+    let threadId = thread?.id ?? uuid()
     let composed
     try {
       composed = await compose(turn, { auth, cfg, session, thread, threadId, signal: abort.signal })
@@ -474,18 +477,35 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
       throw e
     }
     const run = async (onEvent) => {
-      try {
-        const res = await send(composed.input, onEvent).catch(async (e) => {
+      let heard = false
+      const listen = (event) => {
+        if (event?.text) heard = true
+        onEvent(event)
+      }
+      const sendTurn = () =>
+        send(composed.input, listen).catch(async (e) => {
           // refused as too large although it was measured to fit: nothing
           // was taken, so it is sent once more, made smaller
           if (!(e instanceof UpstreamError) || e.kind !== "too_large" || !cfg.maxFrameBytes) throw e
           const smaller = { ...cfg, maxFrameBytes: Math.floor(cfg.maxFrameBytes * 0.7) }
           composed = await compose(turn, { auth, cfg: smaller, session, thread, threadId, signal: abort.signal })
-          return send(composed.input, onEvent)
+          return send(composed.input, listen)
+        })
+      try {
+        const res = await sendTurn().catch(async (e) => {
+          // Amazon Quick's guardrail now and then turns down an ordinary
+          // request that passes when sent again: while nothing of the turn
+          // has been passed on, it is sent once more, whole, to a new thread
+          if (!(e instanceof UpstreamError) || e.kind !== "blocked" || heard || abort.signal.aborted) throw e
+          threads.drop(thread)
+          thread = null
+          threadId = uuid()
+          composed = await compose(turn, { auth, cfg, session, thread, threadId, signal: abort.signal })
+          return sendTurn()
         })
         // a thread that was told the allowance is used up is not gone on with
         if (usageLimitReply(res.text)) throw new UpstreamError("usage_limit", `it answered "${res.text.trim()}"`)
-        if (cfg.stateful) threads.commit({ id: threadId, account, session: conversation, custom: composed.custom, ...afterTurn(turn, thread, composed, res.text) }, keys)
+        if (cfg.stateful) threads.commit({ id: threadId, account, session: conversation, lane, custom: composed.custom, ...afterTurn(turn, thread, composed, res.text) }, keys)
         settle()
         return res
       } catch (e) {
@@ -496,14 +516,14 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
     return turn.stream ? stream(turn, run, abort, cfg.headerWaitMs) : complete(turn, run)
   }
 
-  const thread = cfg.stateful ? threads.match(account, conversation, keys) : null
+  const thread = cfg.stateful ? threads.match(account, conversation, keys, lane) : null
   try {
     try {
       return await attempt(thread)
     } catch (e) {
       // a thread Amazon Quick no longer takes: the conversation starts a
-      // new one, sent whole
-      if (!thread || signal?.aborted || (e instanceof UpstreamError && (e.kind === "handshake" || e.kind === "usage_limit"))) throw e
+      // new one, sent whole (a turned-down turn was already sent so)
+      if (!thread || signal?.aborted || (e instanceof UpstreamError && (e.kind === "handshake" || e.kind === "usage_limit" || e.kind === "blocked"))) throw e
       return await attempt(null)
     }
   } catch (e) {

@@ -48,7 +48,9 @@ export class ThreadStore {
   // The thread `keys` (a request's messages, system ones left out) goes on
   // from, and how many of them it already has. A thread is taken while its
   // turn runs, so two requests never write to one thread at once.
-  match(account, session, keys) {
+  // A thread is also kept to its `lane`: requests with tools and without
+  // them do not share one.
+  match(account, session, keys, lane = "tools") {
     const now = Date.now()
     let best = null
     for (const [id, t] of this.threads) {
@@ -56,7 +58,7 @@ export class ThreadStore {
         this.threads.delete(id)
         continue
       }
-      if (t.busy || t.account !== account || t.session !== session) continue
+      if (t.busy || t.account !== account || t.session !== session || (t.lane ?? "tools") !== lane) continue
       if (t.keys.length >= keys.length || (best && t.keys.length <= best.keys.length)) continue
       if (t.keys.every((k, i) => k === keys[i])) best = t
     }

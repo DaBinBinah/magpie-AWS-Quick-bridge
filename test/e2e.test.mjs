@@ -288,8 +288,38 @@ describe("chat", () => {
     const events = await sse(await post({ model: "smart", stream: true, messages: [{ role: "user", content: "think again" }] }))
     expect(events.map((e) => e.choices[0].delta.reasoning_content ?? "").join("")).toBe("hmm")
     mock.state.script = () => [{ type: "guardrail_blocked", payload: { message: "blocked by policy" } }]
+    const before = mock.state.turns.length
     expect((await post({ model: "smart", messages: [{ role: "user", content: "bad" }] })).status).toBe(400)
+    // sent once more, and no more
+    expect(mock.state.turns.length - before).toBe(2)
     mock.state.script = null
+  })
+
+  test("a turn the guardrail turns down before anything is sent goes again, whole, to a new thread", async () => {
+    let sends = 0
+    const ok = [{ type: "text_delta", payload: { delta: "fine" } }, { type: "message_complete", payload: {} }, { type: "turn_completed", payload: {} }]
+    mock.state.script = () => (++sends === 1 ? [{ type: "guardrail_blocked", payload: { message: "blocked by policy" } }] : ok)
+    const h = { headers: { "x-aws-quick-conversation": "gb1" } }
+    const messages = [{ role: "user", content: "hello" }, { role: "assistant", content: "hi" }, { role: "user", content: "go on" }]
+    try {
+      const body = await (await post({ model: "smart", messages }, h)).json()
+      expect(body.choices[0].message.content).toBe("fine")
+      const [first, second] = mock.state.turns.slice(-2)
+      expect(second.thread_id).not.toBe(first.thread_id)
+      expect(second.text).toBe(first.text)
+      sends = 0
+      const events = await sse(await post({ model: "smart", stream: true, messages: [{ role: "user", content: "again" }] }, h))
+      expect(events.map((e) => e.choices[0]?.delta?.content ?? "").join("")).toBe("fine")
+      // once something was passed on, the refusal is the answer
+      sends = 1
+      mock.state.script = () => [{ type: "thinking_delta", payload: { delta: "hmm" } }, { type: "guardrail_blocked", payload: { message: "blocked by policy" } }]
+      const before = mock.state.turns.length
+      const late = await (await post({ model: "smart", stream: true, messages: [{ role: "user", content: "late" }] }, h)).text()
+      expect(late).toContain("blocked by policy")
+      expect(mock.state.turns.length - before).toBe(1)
+    } finally {
+      mock.state.script = null
+    }
   })
 
   // a turn of two model calls with Amazon Quick's own tool between them, the
@@ -521,6 +551,20 @@ describe("a conversation over several requests", () => {
     const three = mock.state.turns.at(-1)
     expect(three.thread_id).toBe(two.thread_id)
     expect(three.custom_prompt).toContain("<client_tool_protocol>")
+  })
+
+  test("a request without tools in the middle does not take the thread of the turns with tools", async () => {
+    const h = { headers: { "x-aws-quick-conversation": "s9" } }
+    const hello = [system, { role: "user", content: "hello" }]
+    const first = await (await post({ model: "smart", tools, messages: hello }, h)).json()
+    const main = mock.state.turns.at(-1).thread_id
+    const so_far = [...hello, first.choices[0].message]
+    await post({ model: "smart", messages: [...so_far, { role: "user", content: "Is the task done? Answer yes or no." }] }, h)
+    expect(mock.state.turns.at(-1).thread_id).not.toBe(main)
+    await post({ model: "smart", tools, messages: [...so_far, { role: "user", content: "next" }] }, h)
+    const last = mock.state.turns.at(-1)
+    expect(last.thread_id).toBe(main)
+    expect(last.text).toStartWith("next\n\n[Note from my agent")
   })
 
   test("another conversation, or an edited history, starts a new thread", async () => {
