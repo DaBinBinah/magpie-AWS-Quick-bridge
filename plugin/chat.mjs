@@ -105,6 +105,7 @@ export function failureResponse(error, spent = null) {
   if (error.kind === "too_large")
     return errorResponse(400, "context_length_exceeded", `the request does not fit Amazon Quick's 64 KB message limit (${error.message})`)
   if (error.kind === "blocked") return errorResponse(400, "content_filter", error.message)
+  if (error.kind === "stalled") return errorResponse(422, "invalid_request_error", error.message)
   if (error.kind === "upstream" && THROTTLED.test(error.message)) return errorResponse(429, "rate_limit_exceeded", error.message)
   return errorResponse(502, "upstream_error", error.message)
 }
@@ -416,7 +417,8 @@ function stream(turn, run, abort, headerWaitMs = 0) {
     .catch((error) => {
       clearTimeout(waiting)
       if (!started) return first.reject(error)
-      raw({ error: { message: String(error?.message ?? error), type: "upstream_error", code: "upstream_error" } })
+      const kind = error?.kind === "stalled" ? "invalid_request_error" : "upstream_error"
+      raw({ error: { message: String(error?.message ?? error), type: kind, code: kind } })
       end()
     })
 
@@ -476,23 +478,81 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
       threads.drop(thread)
       throw e
     }
+    const isMidStreamCutoff = (e) => {
+      if (!(e instanceof UpstreamError)) return false
+      if (e.kind === "transport") return true
+      if (e.kind !== "upstream" || THROTTLED.test(e.message)) return false
+      return /stream_error|turn_failed|stream|closed|interrupt|abort|truncat|eof|reset|disconnect|unexpected/i.test(e.message)
+    }
     const run = async (onEvent) => {
       let heard = false
+      let sawText = false
+      let reasoning = ""
       const listen = (event) => {
-        if (event?.text) heard = true
+        if (event?.text) {
+          heard = true
+          if (event.type === "reasoning") reasoning += event.text
+          else if (event.type === "text") sawText = true
+        }
         onEvent(event)
       }
-      const sendTurn = () =>
-        send(composed.input, listen).catch(async (e) => {
+      const sendTurn = (input = composed.input) =>
+        send(input, listen).catch(async (e) => {
           // refused as too large although it was measured to fit: nothing
           // was taken, so it is sent once more, made smaller
-          if (!(e instanceof UpstreamError) || e.kind !== "too_large" || !cfg.maxFrameBytes) throw e
+          if (input !== composed.input || !(e instanceof UpstreamError) || e.kind !== "too_large" || !cfg.maxFrameBytes) throw e
           const smaller = { ...cfg, maxFrameBytes: Math.floor(cfg.maxFrameBytes * 0.7) }
           composed = await compose(turn, { auth, cfg: smaller, session, thread, threadId, signal: abort.signal })
           return send(composed.input, listen)
         })
+      const sendWithContinuation = async () => {
+        const maxCont = cfg.streamContinuations ?? 1
+        const stallMs = cfg.thinkOnlyStallMs ?? 4 * 60_000
+        let current = composed.input
+        for (let cont = 0; ; cont++) {
+          const startedAt = Date.now()
+          try {
+            return await sendTurn(current)
+          } catch (e) {
+            // Mid-turn server cutoff after reasoning only (Quick's per-turn
+            // output cap): continue once on the same thread from the tail of
+            // the reasoning; a long stall with no continuations left fails as
+            // 422 so clients stop retrying the same request in a loop.
+            const reasoningOnly = isMidStreamCutoff(e) && reasoning.length > 0 && !sawText && !abort.signal.aborted
+            if (!reasoningOnly) throw e
+            if (cont < maxCont) {
+              const tail = reasoning.slice(-3500).trim()
+              const note = "\n\n[Upstream stream interrupted — resuming from where reasoning left off…]\n\n"
+              reasoning += note
+              listen({ type: "reasoning", text: note })
+              current = {
+                ...composed.input,
+                threadId,
+                resume: true,
+                systemPrompt: "",
+                attachments: undefined,
+                reminder: turn.bridge ? toolReminder(turn.index) : "",
+                prompt: [
+                  "The previous reply was cut off before finishing. Here is where you left off:",
+                  tail,
+                  "Please continue directly from this point and provide your response or tool request.",
+                ].join("\n\n"),
+              }
+              continue
+            }
+            const elapsed = Date.now() - startedAt
+            if (stallMs > 0 && elapsed >= stallMs) {
+              throw new UpstreamError(
+                "stalled",
+                `Amazon Quick thought for ~${Math.max(1, Math.round(elapsed / 60_000))} min without producing text or a tool call before the server cut off the turn. Retrying the same request usually stalls the same way: break the task into smaller steps or lower the thinking effort.`,
+              )
+            }
+            throw e
+          }
+        }
+      }
       try {
-        const res = await sendTurn().catch(async (e) => {
+        const res = await sendWithContinuation().catch(async (e) => {
           // Amazon Quick's guardrail now and then turns down an ordinary
           // request that passes when sent again: while nothing of the turn
           // has been passed on, it is sent once more, whole, to a new thread
@@ -501,7 +561,7 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
           thread = null
           threadId = uuid()
           composed = await compose(turn, { auth, cfg, session, thread, threadId, signal: abort.signal })
-          return sendTurn()
+          return sendWithContinuation()
         })
         // a thread that was told the allowance is used up is not gone on with
         if (usageLimitReply(res.text)) throw new UpstreamError("usage_limit", `it answered "${res.text.trim()}"`)
@@ -523,7 +583,7 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
     } catch (e) {
       // a thread Amazon Quick no longer takes: the conversation starts a
       // new one, sent whole (a turned-down turn was already sent so)
-      if (!thread || signal?.aborted || (e instanceof UpstreamError && (e.kind === "handshake" || e.kind === "usage_limit" || e.kind === "blocked"))) throw e
+      if (!thread || signal?.aborted || (e instanceof UpstreamError && (e.kind === "handshake" || e.kind === "usage_limit" || e.kind === "blocked" || e.kind === "stalled"))) throw e
       return await attempt(null)
     }
   } catch (e) {

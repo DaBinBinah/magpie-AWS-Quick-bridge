@@ -239,6 +239,70 @@ describe("tool bridge", () => {
     }
   })
 
+  test("backtick-quoted tool markers in prose stay literal text, streamed or not", () => {
+    const names = new Set(["Read", "Bash"])
+    const prose = "Use `<tool_call>` or `<client_tool_call>` to invoke a tool, then read {\"ok\": true}."
+    expect(toolbridge.parseClientToolCalls(prose, names)).toEqual({ text: prose, replies: [] })
+    for (let cut = 0; cut <= prose.length; cut++) {
+      let text = ""
+      const s = new toolbridge.BridgeStream(names, (t) => (text += t))
+      s.push(prose.slice(0, cut))
+      s.push(prose.slice(cut))
+      expect({ text, calls: s.finish() }).toEqual({ text: prose, calls: [] })
+    }
+    // Prose mentioning the marker followed by a real tool call still runs the call
+    const mixed = 'Format: `<tool_call>`.\n<tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>'
+    for (let cut = 0; cut <= mixed.length; cut++) {
+      let text = ""
+      const s = new toolbridge.BridgeStream(names, (t) => (text += t))
+      s.push(mixed.slice(0, cut))
+      s.push(mixed.slice(cut))
+      const calls = s.finish()
+      expect({ text: text.trim(), calls: calls.map((c) => c.name) }).toEqual({ text: "Format: `<tool_call>`.", calls: ["Read"] })
+    }
+  })
+
+  test("quoted numeric/boolean arguments are normalized by schema and freeform apply_patch input is preserved", () => {
+    const schemas = new Map([
+      [
+        "Search",
+        {
+          type: "object",
+          properties: {
+            query: { type: "string" },
+            limit: { type: "integer" },
+            recursive: { type: "boolean" },
+            offset: { anyOf: [{ type: "integer" }, { type: "null" }] },
+            pages: { type: "array", items: { type: "integer" } },
+            filter: { type: "object", properties: { minScore: { type: "number" }, exact: { type: "boolean" } } },
+          },
+        },
+      ],
+      ["apply_patch", { type: "object", properties: { input: { type: "string" } }, required: ["input"] }],
+    ])
+    const names = new Set(["Search", "apply_patch"])
+    const raw =
+      '<client_tool_call>{"name":"Search","arguments":{"query":"42","limit":"10","recursive":"true","offset":"0","pages":["1","2"],"filter":{"minScore":"5","exact":"false"}}}</client_tool_call>'
+    const parsed = toolbridge.parseClientToolCalls(raw, names, schemas)
+    expect(JSON.parse(parsed.replies[0].arguments)).toEqual({
+      query: "42",
+      limit: 10,
+      recursive: true,
+      offset: 0,
+      pages: [1, 2],
+      filter: { minScore: 5, exact: false },
+    })
+    expect(toolbridge.argumentProblems(parsed.replies[0], schemas.get("Search"))).toEqual([])
+    const patchText = "*** Begin Patch\n*** Update File: a.txt\n@@\n-old\n+new\n*** End Patch"
+    const patchCall = toolbridge.parseClientToolCalls(
+      `<tool_call>${JSON.stringify({ name: "apply_patch", arguments: patchText })}</tool_call>`,
+      names,
+      schemas,
+    )
+    expect(JSON.parse(patchCall.replies[0].arguments)).toEqual({ input: patchText })
+    expect(toolbridge.argumentProblems(patchCall.replies[0], schemas.get("apply_patch"))).toEqual([])
+  })
+
   test("a tool name in another case is the client's tool, unless two tools differ only in case", () => {
     const call = (name, names) => toolbridge.parseClientToolCalls(`<client_tool_call>{"name":"${name}","arguments":{}}</client_tool_call>`, new Set(names)).replies[0]?.name
     expect(call("read", ["Read", "Bash"])).toBe("Read")

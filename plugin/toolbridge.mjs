@@ -294,12 +294,61 @@ function parseEnvelopes(payload) {
   return found && !payload.slice(found.end).trim() ? envelopesOf(found.value) : []
 }
 
-function repliesFrom(envelopes, allowed) {
+// Coerces unambiguous stringified integers/booleans to match the tool's JSON
+// schema (recursing into objects, arrays and nullable anyOf/oneOf unions).
+function normalizeToolValue(value, schema, depth = 0) {
+  if (!schema || typeof schema !== "object" || depth > 24 || value == null) return value
+  const variants = schema.anyOf ?? schema.oneOf
+  if (Array.isArray(variants)) {
+    const choices = variants.filter((o) => o && o.type !== "null")
+    if (choices.length !== 1 || schema.type) return value
+    return normalizeToolValue(value, choices[0], depth + 1)
+  }
+  const types = Array.isArray(schema.type) ? schema.type.filter((t) => t !== "null") : [schema.type]
+  if (types.length !== 1) return value
+  const [type] = types
+  if (Array.isArray(value) && schema.items && !schema.prefixItems && !Array.isArray(schema.items)) {
+    return value.map((item) => normalizeToolValue(item, schema.items, depth + 1))
+  }
+  if (typeof value === "object" && !Array.isArray(value) && schema.properties) {
+    const out = { ...value }
+    for (const key of Object.keys(value)) {
+      if (Object.hasOwn(schema.properties, key)) out[key] = normalizeToolValue(value[key], schema.properties[key], depth + 1)
+    }
+    return out
+  }
+  if (typeof value !== "string") return value
+  if (type === "boolean" && (value === "true" || value === "false")) return value === "true"
+  if ((type === "integer" || type === "number") && /^(0|[1-9]\d{0,15})$/.test(value)) {
+    const n = Number(value)
+    if (Number.isSafeInteger(n)) return n
+  }
+  return value
+}
+
+function normalizeArguments(name, raw, schema) {
+  let args = raw
+  if (typeof args === "string") {
+    if (name === "apply_patch" && /^\*\*\* Begin Patch\r?\n/.test(args) && /\n\*\*\* End Patch\s*$/.test(args)) {
+      args = { input: args }
+    } else {
+      try {
+        args = JSON.parse(args)
+      } catch {}
+    }
+  }
+  if (args && typeof args === "object" && !Array.isArray(args) && schema) {
+    args = normalizeToolValue(args, schema)
+  }
+  return argumentString(args)
+}
+
+function repliesFrom(envelopes, allowed, schemas) {
   const out = []
   for (const env of envelopes) {
     const name = typeof env?.name === "string" ? clientName(env.name.trim(), allowed) : ""
     if (!name || !allowed.has(name)) continue
-    out.push({ id: callId(), name, arguments: argumentString(env.arguments) })
+    out.push({ id: callId(), name, arguments: normalizeArguments(name, env.arguments, schemas?.get(name)) })
   }
   return out
 }
@@ -309,30 +358,38 @@ function repliesFrom(envelopes, allowed) {
 export const PLAIN_OPEN = "<tool_call>"
 const PLAIN_CLOSE = "</tool_call>"
 
-function markerCalls(text, allowed, open, close) {
+function markerCalls(text, allowed, open, close, schemas) {
   let clean = ""
   let rest = text
   const replies = []
   for (;;) {
     const start = rest.indexOf(open)
     if (start < 0) break
+    // A marker quoted in Markdown prose (`<tool_call>`) is literal text.
+    const before = start > 0 ? rest[start - 1] : clean.at(-1)
+    const after = rest[start + open.length]
+    if (before === "`" && after === "`") {
+      clean += rest.slice(0, start + open.length)
+      rest = rest.slice(start + open.length)
+      continue
+    }
     const end = rest.indexOf(close, start + open.length)
     if (end < 0) {
       // the closing marker is missing, as when the reply ran out of room:
       // a whole call before it still counts
       const body = rest.slice(start + open.length)
       const found = leadingJson(body)
-      const calls = found ? repliesFrom(envelopesOf(found.value), allowed) : []
+      const calls = found ? repliesFrom(envelopesOf(found.value), allowed, schemas) : []
       if (calls.length) {
         clean += rest.slice(0, start)
         replies.push(...calls)
-        const after = body.slice(found.end)
-        rest = after.trim() && close.startsWith(after.trim()) ? "" : after
+        const tail = body.slice(found.end)
+        rest = tail.trim() && close.startsWith(tail.trim()) ? "" : tail
       }
       break
     }
     clean += rest.slice(0, start)
-    replies.push(...repliesFrom(parseEnvelopes(rest.slice(start + open.length, end)), allowed))
+    replies.push(...repliesFrom(parseEnvelopes(rest.slice(start + open.length, end)), allowed, schemas))
     rest = rest.slice(end + close.length)
   }
   if (!replies.length) return { text, replies: [] }
@@ -341,10 +398,10 @@ function markerCalls(text, allowed, open, close) {
 
 // Removes valid markers from text and returns the remaining assistant text.
 // Markers naming unknown tools leave the text untouched.
-export function extractToolCalls(text, allowed) {
+export function extractToolCalls(text, allowed, schemas) {
   if (!allowed?.size) return { text, replies: [] }
-  const marked = markerCalls(text, allowed, TOOL_OPEN, TOOL_CLOSE)
-  const plain = markerCalls(marked.text, allowed, PLAIN_OPEN, PLAIN_CLOSE)
+  const marked = markerCalls(text, allowed, TOOL_OPEN, TOOL_CLOSE, schemas)
+  const plain = markerCalls(marked.text, allowed, PLAIN_OPEN, PLAIN_CLOSE, schemas)
   return plain.replies.length ? { text: plain.text, replies: [...marked.replies, ...plain.replies] } : marked
 }
 
@@ -380,7 +437,7 @@ export function extractInvokeCalls(text, allowed, schemas) {
     const props = schemas?.get(name)?.properties ?? {}
     const args = {}
     for (const [, key, value] of body.matchAll(PARAMETER)) args[key] = parameterValue(value, schemas ? props[key] ?? null : undefined)
-    replies.push({ id: callId(), name, arguments: argumentString(args) })
+    replies.push({ id: callId(), name, arguments: normalizeArguments(name, args, schemas?.get(name)) })
     return ""
   })
   if (!replies.length) return { text, replies: [] }
@@ -389,13 +446,13 @@ export function extractInvokeCalls(text, allowed, schemas) {
 
 // The calls written with the marker, then those written as <invoke>.
 function markedCalls(text, allowed, schemas) {
-  const marked = extractToolCalls(text, allowed)
+  const marked = extractToolCalls(text, allowed, schemas)
   const invoked = extractInvokeCalls(marked.text, allowed, schemas)
   return invoked.replies.length ? { text: invoked.text, replies: [...marked.replies, ...invoked.replies] } : marked
 }
 
 // Handles a model that answers with a bare JSON object instead of the marker.
-export function extractBareToolCall(text, allowed) {
+export function extractBareToolCall(text, allowed, schemas) {
   if (!allowed?.size) return { text, replies: [] }
   let trimmed = text.trim()
   if (trimmed.startsWith("```")) {
@@ -406,13 +463,13 @@ export function extractBareToolCall(text, allowed) {
     }
   }
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return { text, replies: [] }
-  const replies = repliesFrom(parseEnvelopes(trimmed), allowed)
+  const replies = repliesFrom(parseEnvelopes(trimmed), allowed, schemas)
   return replies.length ? { text: "", replies } : { text, replies: [] }
 }
 
 export function parseClientToolCalls(text, allowed, schemas) {
   const marked = markedCalls(text, allowed, schemas)
-  return marked.replies.length ? marked : extractBareToolCall(text, allowed)
+  return marked.replies.length ? marked : extractBareToolCall(text, allowed, schemas)
 }
 
 const OPENERS = [TOOL_OPEN, PLAIN_OPEN, ...INVOKE_OPENERS]
@@ -429,6 +486,7 @@ export class BridgeStream {
     this.mode = "start" // start | text | held
     this.pending = ""
     this.emitted = false
+    this.lastChar = ""
   }
 
   emit(text) {
@@ -440,6 +498,7 @@ export class BridgeStream {
       return
     }
     this.emitted = true
+    this.lastChar = text.at(-1)
     this.onText(text)
   }
 
@@ -456,8 +515,33 @@ export class BridgeStream {
       }
       this.mode = "text"
     }
-    const at = Math.min(...OPENERS.map((o) => this.pending.indexOf(o)).filter((i) => i >= 0))
-    if (at < Infinity) {
+    for (;;) {
+      let at = Infinity
+      let opener = ""
+      for (const o of OPENERS) {
+        const i = this.pending.indexOf(o)
+        if (i >= 0 && i < at) {
+          at = i
+          opener = o
+        }
+      }
+      if (at === Infinity) break
+      const prev = at > 0 ? this.pending[at - 1] : this.lastChar
+      if (prev === "`") {
+        const afterIdx = at + opener.length
+        if (afterIdx >= this.pending.length) {
+          const ready = this.pending.slice(0, at)
+          this.pending = this.pending.slice(at)
+          this.emit(ready)
+          return
+        }
+        if (this.pending[afterIdx] === "`") {
+          const ready = this.pending.slice(0, afterIdx + 1)
+          this.pending = this.pending.slice(afterIdx + 1)
+          this.emit(ready)
+          continue
+        }
+      }
       const before = this.pending.slice(0, at)
       this.pending = this.pending.slice(at)
       this.mode = "held"

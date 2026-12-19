@@ -50,6 +50,10 @@ export function settings(options = {}) {
     headerWaitMs: /^(off|0)$/i.test(String(options.header_wait ?? "").trim()) ? 0 : durationMs(options.header_wait, 10_000),
     // the tools Amazon Quick runs itself are named with the thinking, as "[Quick: web_search]"
     showQuickTools: options.show_quick_tools !== false,
+    // how many times to resume in-stream on the same thread when Quick cuts off a reasoning-only turn
+    streamContinuations: Number.isInteger(options.stream_continuations) && options.stream_continuations >= 0 ? options.stream_continuations : 1,
+    // a reasoning-only cutoff after this long with no continuations left fails as a non-retryable 422; "off" or 0 disables
+    thinkOnlyStallMs: /^(off|0)$/i.test(String(options.think_only_stall ?? "").trim()) ? 0 : durationMs(options.think_only_stall, 4 * 60_000),
     proxy: text(options.proxy),
     provider: oauth.normalizedProvider(options.provider),
     stage: oauth.normalizedStage(options.build_stage),

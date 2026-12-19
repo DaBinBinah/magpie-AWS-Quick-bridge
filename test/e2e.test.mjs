@@ -322,6 +322,50 @@ describe("chat", () => {
     }
   })
 
+  test("a mid-turn reasoning-only server cutoff resumes once on the same thread; a long stall with no continuations fails as 422", async () => {
+    let sends = 0
+    const cutoff = [
+      { type: "thinking_delta", payload: { delta: "step 1: inspect the code" } },
+      { type: "stream_error", payload: { message: "stream closed unexpectedly" } },
+    ]
+    const done = [
+      { type: "thinking_delta", payload: { delta: "step 2: finish" } },
+      { type: "text_delta", payload: { delta: "all done" } },
+      { type: "message_complete", payload: {} },
+      { type: "turn_completed", payload: {} },
+    ]
+    mock.state.script = () => (++sends === 1 ? cutoff : done)
+    const h = { headers: { "x-aws-quick-conversation": "cont1" } }
+    try {
+      const events = await sse(await post({ model: "smart", stream: true, messages: [{ role: "user", content: "solve it" }] }, h))
+      const text = events.map((e) => e.choices[0]?.delta?.content ?? "").join("")
+      const reasoning = events.map((e) => e.choices[0]?.delta?.reasoning_content ?? "").join("")
+      expect(text).toBe("all done")
+      expect(reasoning).toContain("step 1: inspect the code")
+      expect(reasoning).toContain("resuming from where reasoning left off")
+      expect(reasoning).toContain("step 2: finish")
+      const [first, second] = mock.state.turns.slice(-2)
+      expect(second.thread_id).toBe(first.thread_id)
+      expect(second.text).toContain("step 1: inspect the code")
+      expect(second.text).toContain("Please continue directly from this point")
+
+      // A stall after continuations are exhausted fails as non-retryable 422
+      mock.state.script = () => cutoff
+      mock.state.delayMs = 25
+      const res422 = await _internal.chatCompletions({
+        body: { model: "smart", messages: [{ role: "user", content: "huge task" }] },
+        auth,
+        cfg: _internal.settings({ stream_continuations: 0, think_only_stall: "5ms" }),
+      })
+      expect(res422.status).toBe(422)
+      const errBody = await res422.json()
+      expect(errBody.error.type).toBe("invalid_request_error")
+    } finally {
+      mock.state.script = null
+      mock.state.delayMs = 0
+    }
+  })
+
   // a turn of two model calls with Amazon Quick's own tool between them, the
   // counts as a real account reported them
   const searched = () => [
