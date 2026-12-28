@@ -86,7 +86,7 @@ function messages(list) {
 
 function effort(body) {
   const asked = String(body.output_config?.effort ?? "").toLowerCase()
-  if (asked) return asked === "max" || asked === "xhigh" ? "high" : asked
+  if (asked) return asked
   const budget = Number(body.thinking?.budget_tokens)
   if (body.thinking?.type !== "enabled" || !(budget > 0)) return undefined
   return budget < 4_000 ? "low" : budget < 16_000 ? "medium" : "high"
@@ -108,8 +108,11 @@ export function toChat(body) {
     stream: body.stream === true,
     stream_options: { include_usage: true },
   }
-  // tools the client runs: Anthropic's own (web search, …) have no schema,
-  // and a deferred one is only a name until the client sends it in full
+  // Anthropic's own web search, which Claude Code's WebSearch asks for in a
+  // request of its own, is done by Amazon Quick's
+  if ((Array.isArray(body.tools) ? body.tools : []).some((t) => /^web_search_\d/.test(t?.type ?? ""))) chat.web_search_options = {}
+  // tools the client runs: Anthropic's own have no schema, and a deferred
+  // one is only a name until the client sends it in full
   const tools = (Array.isArray(body.tools) ? body.tools : []).filter((t) => t?.name && t.input_schema && t.defer_loading !== true)
   if (tools.length) chat.tools = tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description ?? "", parameters: t.input_schema } }))
   const choice = toolChoice(body.tool_choice)
@@ -164,6 +167,13 @@ export async function fromChat(response, req) {
     let index = -1
     let open = ""
     let calls = 0
+    // a turn with nothing to show for a while is seen to go on
+    let pinged = Date.now()
+    const ping = () => {
+      if (Date.now() - pinged < 10_000) return
+      pinged = Date.now()
+      send("ping", { type: "ping" })
+    }
     const close = () => {
       if (!open) return
       if (open === "thinking") send("content_block_delta", { type: "content_block_delta", index, delta: { type: "signature_delta", signature: "" } })
@@ -178,7 +188,10 @@ export async function fromChat(response, req) {
     }
     for await (const event of turnEvents(response)) {
       if (event.type === "reasoning") {
-        if (!req.thinking) continue
+        if (!req.thinking) {
+          ping()
+          continue
+        }
         block("thinking", { type: "thinking", thinking: "", signature: "" })
         send("content_block_delta", { type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: event.text } })
       } else if (event.type === "text") {
@@ -188,7 +201,8 @@ export async function fromChat(response, req) {
         calls++
         block("tool_use", { type: "tool_use", id: event.call.id, name: event.call.name, input: {} })
         send("content_block_delta", { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(parsed(event.call.arguments)) } })
-      } else if (event.type === "error") {
+      } else if (event.type === "waiting") ping()
+      else if (event.type === "error") {
         close()
         return send("error", { type: "error", error: { type: "api_error", message: event.message } })
       } else if (event.type === "done") {

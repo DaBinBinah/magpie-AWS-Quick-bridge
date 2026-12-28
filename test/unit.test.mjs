@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { _internal } from "../index.mjs"
 import * as files from "../plugin/files.mjs"
 
@@ -100,13 +103,13 @@ describe("tool bridge", () => {
 
   const allowed = new Set(["get_weather"])
 
-  test("markers become tool calls, unknown tools stay text", () => {
+  test("markers become tool calls, a call to an unknown tool is reported", () => {
     const { text, replies } = toolbridge.parseClientToolCalls('ok <client_tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</client_tool_call>', allowed)
     expect(text).toBe("ok")
     expect(replies).toHaveLength(1)
     expect(replies[0]).toMatchObject({ name: "get_weather", arguments: '{"city":"Paris"}' })
-    const unknown = '<client_tool_call>{"name":"rm","arguments":{}}</client_tool_call>'
-    expect(toolbridge.parseClientToolCalls(unknown, allowed)).toEqual({ text: unknown, replies: [] })
+    const unknown = 'So: <client_tool_call>{"name":"rm","arguments":{}}</client_tool_call>'
+    expect(toolbridge.parseClientToolCalls(unknown, allowed)).toEqual({ text: "So:", replies: [], broken: ['there is no tool named "rm"'] })
   })
 
   test("a call's arguments are checked for required keys and top-level types only", () => {
@@ -130,9 +133,9 @@ describe("tool bridge", () => {
     expect(toolbridge.parseClientToolCalls('<client_tool_call>{"name":"get_weather","arguments":{"city":"P"}}', allowed).replies).toHaveLength(1)
     // a brace inside a string does not end the call
     expect(JSON.parse(toolbridge.parseClientToolCalls('<client_tool_call>{"name":"get_weather","arguments":{"city":"}"}}', allowed).replies[0].arguments)).toEqual({ city: "}" })
-    // cut inside the JSON: nothing to call, the text stays
+    // cut inside the JSON: nothing to call, and the user is not shown it
     const half = 'ok <client_tool_call>{"name":"get_weather","arguments":{"city":"Pa'
-    expect(toolbridge.parseClientToolCalls(half, allowed)).toEqual({ text: half, replies: [] })
+    expect(toolbridge.parseClientToolCalls(half, allowed)).toEqual({ text: "ok", replies: [], broken: ["it was cut off before its end"] })
     // a marker's payload is one JSON value and nothing more
     const extra = '<client_tool_call>{"name":"get_weather"} trailing</client_tool_call>'
     expect(toolbridge.parseClientToolCalls(extra, allowed).replies).toEqual([])
@@ -181,8 +184,21 @@ describe("tool bridge", () => {
     for (const r of streamed('\n<client_tool_call>{"name":"get_weather","arguments":{}}</client_tool_call>\n')) expect(r).toEqual({ text: "", calls: ["get_weather{}"] })
   })
 
-  test("plain text, an unfinished marker and an unknown tool all arrive whole", () => {
-    for (const reply of ["a < b and <client_tool nothing", '<client_tool_call>{"name":"rm"}</client_tool_call> done', '{"not":"a tool"}', "`code` first"])
+  test("plain text, the marker spoken of and JSON that is no call all arrive whole", () => {
+    for (const reply of [
+      "a < b and <client_tool nothing",
+      "You can write <client_tool_call>, but I see no tools.",
+      "It opens with <client_tool_call>",
+      'As in <client_tool_call>{"name":"TOOL_NAME","arguments":{...}}</client_tool_call>, say.',
+      'Example:\n```\n<client_tool_call>{"name":"rm","arguments":{}}</client_tool_call>\n```\nThat is all.',
+      'In code:\n```\nconst t = 1\n<client_tool_call>{"name":"rm","arguments":{}}</client_tool_call>\n```\nThat is all.',
+      'Such as `<client_tool_call>{"name":"get_weather","arguments":{}}</client_tool_call>` in backquotes.',
+      '{"not":"a tool"}',
+      '```json\n{"name":"my-app","version":"1.0.0"}\n```\nis the package.json.',
+      '{"name":"get_weather","arguments":{"city":"Paris"}}\nis what such a call looks like.',
+      "[1] a source",
+      "`code` first",
+    ])
       for (const r of streamed(reply)) expect(r).toEqual({ text: reply, calls: [] })
   })
 
@@ -227,7 +243,7 @@ describe("tool bridge", () => {
     expect(two.replies.map((r) => r.name)).toEqual(["Bash", "Read"])
     expect(two.text).toBe("")
     const unknown = '<tool_call>{"name":"rm","arguments":{}}</tool_call>'
-    expect(toolbridge.parseClientToolCalls(unknown, names)).toEqual({ text: unknown, replies: [] })
+    expect(toolbridge.parseClientToolCalls(unknown, names)).toEqual({ text: "", replies: [], broken: ['there is no tool named "rm"'] })
     const reply = 'Sure.\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>'
     for (let cut = 0; cut <= reply.length; cut++) {
       let text = ""
@@ -380,6 +396,276 @@ test("the tool description says the agent's own persona text does not change who
   })
 })
 
+// Calls a model did not write as it should: read when there is one way to
+// read them, and otherwise reported, never run and never shown.
+describe("calls that are not quite right", () => {
+  const { parseClientToolCalls: parse, BridgeStream } = toolbridge
+  const schema = (properties, required) => ({ type: "object", properties: Object.fromEntries(properties.map((p) => [p, { type: "string" }])), required })
+  const schemas = new Map([
+    ["Write", schema(["file_path", "content"], ["file_path", "content"])],
+    ["Edit", schema(["file_path", "old_string", "new_string"], ["file_path", "old_string", "new_string"])],
+    ["Bash", schema(["command", "description"], ["command"])],
+    ["Read", { type: "object", properties: { file_path: { type: "string" }, limit: { type: "number" } }, required: ["file_path"] }],
+  ])
+  const names = new Set(schemas.keys())
+  const mark = (json) => `<client_tool_call>${json}</client_tool_call>`
+  const only = (reply) => {
+    const out = parse(reply, names, schemas)
+    expect(out.broken).toBeUndefined()
+    expect(out.replies).toHaveLength(1)
+    return { name: out.replies[0].name, args: JSON.parse(out.replies[0].arguments) }
+  }
+  const none = (reply, why) => {
+    const out = parse(reply, names, schemas)
+    expect(out.replies).toEqual([])
+    expect(out.broken?.[0]).toContain(why)
+    expect(out.text).not.toContain("tool_call")
+  }
+
+  test("quotes left bare inside a string are read by the tool's parameters", () => {
+    expect(only(mark('{"name":"Write","arguments":{"file_path":"a.html","content":"<div class="box" id="x">\\n  <p>hi</p>\n</div>"}}'))).toEqual({
+      name: "Write",
+      args: { file_path: "a.html", content: '<div class="box" id="x">\n  <p>hi</p>\n</div>' },
+    })
+    expect(only(mark('{"name":"Edit","arguments":{"file_path":"a.js","old_string":"say("a")","new_string":"say("b", "c")"}}')).args).toEqual({ file_path: "a.js", old_string: 'say("a")', new_string: 'say("b", "c")' })
+    // a parameter that is no string, before and after
+    expect(only(mark('{"name":"Read","arguments":{"limit": 5, "file_path":"my "own" file"}}')).args).toEqual({ limit: 5, file_path: 'my "own" file' })
+  })
+
+  test("curly quotes, a missing or doubled bracket and a code fence are no obstacle", () => {
+    expect(only(mark("{“name”: “Read”, “arguments”: {“file_path”: “/a b.txt”}}")).args).toEqual({ file_path: "/a b.txt" })
+    expect(only(mark('{"name":"Read","arguments":{"file_path":"/a"}')).args).toEqual({ file_path: "/a" })
+    expect(only(mark('{"name":"Read","arguments":{"file_path":"/a"}}}')).args).toEqual({ file_path: "/a" })
+    expect(only(mark('\n```json\n{"name":"Read","arguments":{"file_path":"/a"}}\n```\n')).args).toEqual({ file_path: "/a" })
+    // a file that has the closing marker in it is written whole
+    const content = "see </client_tool_call> and <client_tool_call>"
+    expect(only(mark(JSON.stringify({ name: "Write", arguments: { file_path: "/d.md", content } }))).args.content).toBe(content)
+    // OpenAI's own shape, and "input" for the arguments
+    expect(only(mark('{"function":{"name":"Read","arguments":"{\\"file_path\\":\\"/a\\"}"}}')).args).toEqual({ file_path: "/a" })
+    expect(only(mark('{"name":"Read","input":{"file_path":"/a"}}')).args).toEqual({ file_path: "/a" })
+  })
+
+  test("what could be read two ways, or is not whole, is not run", () => {
+    // the command holds what looks like the tool's own next parameter
+    none(mark(`{"name":"Bash","arguments":{"command":"curl -d '{"a":"b", "description":"x"}' http://h"}}`), "not valid")
+    none(mark('{"name":"Edit","arguments":{"file_path":"a","old_string":"x", "new_string":"y", "new_string":"z"z"}}'), "not valid")
+    none(mark('{"name":"Write","arguments":{"file_path":"a","content":"an odd " quote"}}'), "not valid")
+    // cut off, although what is there ends like a call
+    none('<client_tool_call>{"name":"Write","arguments":{"file_path":"a.json","content":"{"a":{"b":"c"}}', "cut off")
+    none('Writing.\n<client_tool_call>{"name":"Write","arguments":{"file_path":"a","content":"line 1\\nline', "cut off")
+    none(mark('{"name":"Read","arguments":{"file_path":"/a"}} and more'), "more than")
+    none('Go.\n<invoke name="Bash"><parameter name="command">rm -rf bu', "cut off")
+  })
+
+  test("of several calls, those that can be read are", () => {
+    const good = '{"name":"Read","arguments":{"file_path":"/b"}}'
+    const out = parse(`${mark('{"name":"Bash","arguments":{"command":"echo " hi"}}')}\n${mark(good)}`, names, schemas)
+    expect(out.replies.map((r) => r.arguments)).toEqual(['{"file_path":"/b"}'])
+    expect(out.broken).toHaveLength(1)
+    // the first has no closing marker
+    expect(parse(`<client_tool_call>${good}\n${mark(good)}`, names, schemas).replies).toHaveLength(2)
+  })
+
+  test("a JSON request for tools is read as well, in a code block or not, streamed or not", () => {
+    const calls = '{"status": "need_tool", "calls": [{"name": "Read", "input": {"file_path": "/a"}}, {"name": "Bash", "input": {"command": "ls"}}]}'
+    for (const [reply, text] of [
+      [calls, ""],
+      ["```json\n" + calls + "\n```", ""],
+      ["Let me look.\n\n```json\n" + calls + "\n```\n", "Let me look."],
+      ["Let me look.\n" + calls, "Let me look."],
+      ['Now:\n{"name":"Read","input":{"file_path":"/a"}}\n{"name":"Bash","input":{"command":"ls"}}', "Now:"],
+      ['```\n<client_tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</client_tool_call>\n<client_tool_call>{"name":"Bash","arguments":{"command":"ls"}}</client_tool_call>\n```', ""],
+    ])
+      for (let cut = 0; cut <= reply.length; cut++) {
+        let shown = ""
+        const s = new BridgeStream(names, (t) => (shown += t), schemas)
+        s.push(reply.slice(0, cut))
+        s.push(reply.slice(cut))
+        expect(s.finish().map((c) => [c.name, c.arguments])).toEqual([
+          ["Read", '{"file_path":"/a"}'],
+          ["Bash", '{"command":"ls"}'],
+        ])
+        expect(shown.trim()).toBe(text)
+        expect(s.broken).toEqual([])
+      }
+    // bare quotes in it, and one cut off
+    expect(only('```json\n{"status":"need_tool","calls":[{"name":"Write","input":{"file_path":"a","content":"say "hi""}}]}\n```').args.content).toBe('say "hi"')
+    none('{"status":"need_tool","calls":[{"name":"Write","input":{"file_path":"a","content":"say', "cut off")
+  })
+
+  test("text streams on after a marker that is only spoken of", () => {
+    let shown = ""
+    const s = new BridgeStream(names, (t) => (shown += t), schemas)
+    s.push("A `<client_tool_call>` tag, or <client_tool_call> bare, ")
+    s.push("means nothing here.")
+    expect(shown).toBe("A `<client_tool_call>` tag, or <client_tool_call> bare, means nothing here.")
+    expect(s.finish()).toEqual([])
+  })
+
+  test("a call through Amazon Quick's own channel is the client's when it fits its tool", () => {
+    const at = (name, args, more = {}) => toolbridge.nativeCall(name, args, { allowed: names, schemas, webSearch: false, ...more })
+    expect(at("Read", { file_path: "/a", limit: "3" })).toEqual({ name: "Read", arguments: '{"file_path":"/a","limit":3}' })
+    expect(at("read", undefined)).toEqual({ name: "Read" })
+    expect(at("client_Write", { file_path: "/a", content: "" })?.name).toBe("Write")
+    // Amazon Quick's own tool of that name: other arguments, or its workspace
+    expect(at("Read", { path: "/a" })).toBeNull()
+    expect(at("Read", { file_path: "/a", pages: "1" })).toBeNull()
+    expect(at("Read", { file_path: "/data/workspace/attached_files/a.png" })).toBeNull()
+    expect(at("file_read", { file_path: "/a" })).toBeNull()
+    const search = { allowed: new Set(["web_search"]), schemas: new Map() }
+    expect(at("web_search", { query: "x" }, search)?.name).toBe("web_search")
+    expect(at("web_search", { query: "x" }, { ...search, webSearch: true })).toBeNull()
+    expect(at("client_web_search", { query: "x" }, { ...search, webSearch: true })?.name).toBe("web_search")
+  })
+
+  test("the JSON way of asking for tools, when it is chosen", () => {
+    const tools = [{ type: "function", function: { name: "Read", parameters: schemas.get("Read") } }]
+    const turn = prepare({ messages: [{ role: "user", content: "hi" }], tools }, settings({ tool_convention: "json" }))
+    expect(turn.input.systemPrompt).toContain('```json\n{"status":"need_tool","calls":[{"name":"TOOL_NAME","input":{...}}]}\n```')
+    expect(turn.input.systemPrompt).not.toContain("<client_tool_call>")
+    expect(turn.input.reminder).toContain("need_tool")
+    expect(turn.reminder("Read(file_path*: string)")).toEndWith("My client tools (* marks a required argument): Read(file_path*: string).]")
+  })
+})
+
+describe("what is not for the user", () => {
+  const { SourcesFilter } = _internal.citations
+  const filtered = (text, cut) => {
+    let out = ""
+    const f = new SourcesFilter((t) => (out += t))
+    f.push(text.slice(0, cut))
+    f.push(text.slice(cut))
+    f.finish()
+    return out
+  }
+
+  test("Amazon Quick's source cards are taken out, the same tag in an answer stays", () => {
+    const cards = "It is 42.\n<sources>\n- [numeric args](mem://d5e9)\n[b](https://x.example/a) </sources>"
+    for (let cut = 0; cut <= cards.length; cut++) expect(filtered(cards, cut)).toBe("It is 42.\n")
+    for (const text of ["<sources><source>src/main</source></sources>", "```xml\n<sources>[a](b)</sources>\n```", "an open <sources> tag", "a <sour", "``` <sources>"])
+      for (let cut = 0; cut <= text.length; cut++) expect(filtered(text, cut)).toBe(text)
+  })
+
+  test("an error never carries a token", () => {
+    const { UpstreamError, redact } = _internal.upstream
+    const e = new UpstreamError("handshake", "WebSocket connection to 'wss://h.example/chat?surfaceType=X&token=abc.DEF-123&x=1' failed: Expected 101", 401)
+    expect(e.message).toBe("WebSocket connection to 'wss://h.example/chat?surfaceType=X&token=[hidden]&x=1' failed: Expected 101")
+    expect(redact("Authorization: Bearer eyJhbGciOi.eyJzdWIi.c2ln")).toBe("Authorization: Bearer [hidden]")
+    expect(redact("got eyJhbGciOiJub25l.eyJzdWIiOiJ4In0.sig back")).toBe("got [hidden] back")
+    expect(redact("the token was refused")).toBe("the token was refused")
+  })
+})
+
+describe("the thread of a conversation", () => {
+  const { ThreadStore } = _internal.threads
+  const keys = (...words) => words.map((w) => (w === "a" ? "assistant" : `user:${w}`))
+  const turn = (id, more = {}) => ({ id, account: "acc", session: "s", lane: "tools", custom: "c", since: 0, ...more })
+
+  test("a turn that failed gives its thread back; twice in a row it is given up", () => {
+    const store = new ThreadStore()
+    store.commit(turn("t1"), keys("1"))
+    const next = keys("1", "a", "2")
+    const one = store.match("acc", "s", next)
+    expect(one).toMatchObject({ have: 2, thread: { id: "t1" } })
+    // taken while its turn runs
+    expect(store.match("acc", "s", next)).toBeNull()
+    store.release(one.thread)
+    store.release(store.match("acc", "s", next).thread, { failed: true })
+    store.release(store.match("acc", "s", next).thread, { failed: true })
+    expect(store.match("acc", "s", next)).toBeNull()
+  })
+
+  test("a conversation that went on elsewhere meanwhile comes back to its thread, when it has a name", () => {
+    const store = new ThreadStore()
+    store.commit(turn("t1"), keys("1"))
+    store.commit(turn("t2", { session: "" }), keys("1"))
+    const more = keys("1", "a", "2", "a", "3")
+    expect(store.match("acc", "s", more)).toMatchObject({ have: 2, thread: { id: "t1" } })
+    expect(store.match("acc", "", more)).toBeNull()
+    expect(store.match("acc", "", keys("1", "a", "2"))).toMatchObject({ thread: { id: "t2" } })
+    expect(store.match("other", "s", more)).toBeNull()
+  })
+
+  test("old messages an agent changed do not cost the thread, a changed end does", () => {
+    const store = new ThreadStore()
+    store.commit(turn("t1"), keys("1", "a", "big", "a", "3", "a", "4", "a", "5"))
+    // the second message was cleared to save room
+    expect(store.match("acc", "s", keys("1", "a", "cleared", "a", "3", "a", "4", "a", "5", "a", "6"))).toBeNull()
+    store.commit(turn("t1"), keys("1", "a", "big", "a", "3", "a", "4", "a", "5", "a", "6"))
+    const got = store.match("acc", "s", keys("1", "a", "cleared", "a", "3", "a", "4", "a", "5", "a", "6", "a", "7"))
+    expect(got).toMatchObject({ have: 12, thread: { id: "t1" } })
+    store.release(got.thread)
+    // the last one was rewritten, or the end is there twice
+    expect(store.match("acc", "s", keys("1", "a", "x", "a", "3", "a", "4", "a", "5", "a", "6b", "a", "7"))).toBeNull()
+    expect(store.match("acc", "s", keys("3", "a", "4", "a", "5", "a", "6", "a", "3", "a", "4", "a", "5", "a", "6", "a", "7"))).toBeNull()
+  })
+
+  test("threads are there again after a restart, and the file holds nothing that was said", () => {
+    const dir = mkdtempSync(join(tmpdir(), "aqb-threads-"))
+    const file = join(dir, "sub", "threads-test.json")
+    try {
+      const store = new ThreadStore()
+      store.keepIn(file)
+      const said = [{ role: "user", content: "my secret plan" }].map(_internal.threads.messageKey)
+      store.commit(turn("t1", { account: "ada@example.com", session: "session-7", salvaged: "note", problems: "note", ready: Promise.resolve() }), said)
+      store.commit(turn("t2"), keys("1"))
+      store.drop({ id: "t2" })
+      store.flush()
+      const text = readFileSync(file, "utf8")
+      for (const word of ["ada", "secret", "session-7", "note"]) expect(text).not.toContain(word)
+      if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600)
+
+      const again = new ThreadStore()
+      again.keepIn(file)
+      expect(again.match("ada@example.com", "session-7", [...said, "assistant", "user:x"])).toMatchObject({ have: 2, thread: { id: "t1", custom: "c" } })
+      expect(again.match("acc", "s", keys("1", "a", "2"))).toBeNull()
+      // what another process wrote meanwhile is kept
+      store.commit(turn("t3"), keys("9"))
+      store.flush()
+      again.commit(turn("t4"), keys("8"))
+      again.flush()
+      expect(JSON.parse(readFileSync(file, "utf8")).threads.map((t) => t.id).sort()).toEqual(["t1", "t3", "t4"])
+      // a damaged file is no threads, not an error
+      writeFileSync(file, "{oops")
+      const third = new ThreadStore()
+      third.keepIn(file)
+      expect(third.threads.size).toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("sending in parts", () => {
+  const { head, plan, split, tail, JOIN_NOTE } = _internal.parts
+  const fits = (max) => (text) => Buffer.byteLength(text) <= max
+
+  test("nothing is lost or said twice, whatever the text", () => {
+    for (const text of ["line of text\n".repeat(900), "中文内容。".repeat(1500), "😀".repeat(2000), "x".repeat(9000)]) {
+      const pieces = split(text, fits(1500), 20)
+      expect(pieces.join("")).toBe(text)
+      expect(pieces.every((p) => fits(1500)(p) && p.isWellFormed())).toBe(true)
+      const out = plan(text, { last: fits(2000), part: fits(1500), max: 20 })
+      expect(out.ahead.join("") + out.last.slice(JOIN_NOTE.length)).toBe(text)
+      expect(fits(2000)(out.last)).toBe(true)
+      expect(out.last.length).toBeGreaterThan(400)
+    }
+    expect(split("x".repeat(100), fits(10), 5)).toBeNull()
+    expect(plan("x".repeat(100), { last: fits(5), part: fits(10) })).not.toBeNull()
+    expect(head("short", fits(10)) + tail("short", fits(10))).toBe("shortshort")
+  })
+
+  test("a permission check is told by its policy, its transcript and its having no tools", () => {
+    const policy = "You are a security monitor for autonomous AI coding agents.\nAnswer <block>yes</block> or <block>no</block>."
+    const body = { messages: [{ role: "system", content: policy }, { role: "user", content: "<transcript>\nBash: ls\n</transcript>" }] }
+    const { isReview } = _internal.review
+    expect(isReview(body)).toBe(true)
+    expect(isReview({ ...body, tools: [{ type: "function", function: { name: "x" } }] })).toBe(false)
+    expect(isReview({ messages: [{ role: "user", content: policy }, body.messages[1]] })).toBe(false)
+    expect(isReview({ messages: [body.messages[0], { role: "user", content: "what does <transcript> mean?" }] })).toBe(false)
+  })
+})
+
 describe("oauth", () => {
   test("discovery and redirect addresses", () => {
     expect(oauth.discoveryURL("social", "prod", "", "N", 18080, "1.2.4660")).toBe("https://quick.aws.com/sn?qwSurface=desktop%3AN%3A18080%3A1.2.4660")
@@ -515,6 +801,9 @@ describe("requests", () => {
     expect(of({ "x-thread-id": "t", "x-aws-quick-conversation": "c" })).toBe("c")
     expect(of({ "x-magpie-session": "", "x-session-id": "s" })).toBe("s")
     expect(of({ "x-session-id": "s".repeat(400) })).toHaveLength(256)
+    // a sub-agent of a session is a conversation of its own
+    expect(of({ "x-magpie-session": "s", "x-magpie-subagent": "explore-1" })).toBe("s/explore-1")
+    expect(of({ "x-magpie-subagent": "explore-1" })).toBe("")
     expect(_internal.threads.conversationOf(undefined)).toBe("")
   })
 
@@ -526,6 +815,16 @@ describe("requests", () => {
       thinkingEffort: "high",
       defaultModel: "fast",
     })
+    expect(cfg).toMatchObject({ webSearch: null, longContext: "split", toolConvention: "marker", toolRetries: 1, rememberThreads: true })
+    expect(settings({ web_search: false, long_context: "attach", tool_convention: "json", tool_retries: 0, remember_threads: false, thinking_effort: "max" })).toMatchObject({
+      webSearch: false,
+      longContext: "attach",
+      toolConvention: "json",
+      toolRetries: 0,
+      rememberThreads: false,
+      thinkingEffort: "max",
+    })
+    expect(settings({ web_search: "yes", long_context: "zip", tool_retries: 99 })).toMatchObject({ webSearch: null, longContext: "split", toolRetries: 3 })
     expect(durationMs("1h", 0)).toBe(3600000)
     expect(durationMs(30, 0)).toBe(30000)
     expect(durationMs("soon", 7)).toBe(7)
@@ -598,12 +897,13 @@ describe("requests", () => {
 
   test("reasoning effort becomes thinking_effort", () => {
     expect(thinkingEffort({ reasoning_effort: "minimal" }, "")).toBe("low")
-    expect(thinkingEffort({ reasoning: { effort: "xhigh" } }, "")).toBe("high")
+    expect(thinkingEffort({ reasoning: { effort: "xhigh" } }, "")).toBe("max")
     expect(thinkingEffort({}, "medium")).toBe("medium")
     // magpie's x-magpie-effort header comes first, in its spellings
     expect(thinkingEffort({ reasoning_effort: "high" }, "", "none")).toBe("off")
     expect(thinkingEffort({}, "", "med")).toBe("medium")
-    expect(thinkingEffort({}, "", "xhigh")).toBe("high")
+    expect(thinkingEffort({}, "", "high")).toBe("high")
+    expect(thinkingEffort({}, "", "max")).toBe("max")
     expect(thinkingEffort({ reasoning_effort: "low" }, "medium", "")).toBe("low")
   })
 

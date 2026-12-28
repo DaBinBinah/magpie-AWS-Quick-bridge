@@ -116,6 +116,9 @@ export function startMock({ port = 0, email = "ada@example.com" } = {}) {
             return Response.json(tokens(0))
           }
           if (body.grantType === "refresh_token") {
+            // as Amazon Quick some 30 days after a sign-in, and as a proxy on the way
+            if (body.refreshToken === "ended") return Response.json({ message: "User: arn:aws:sts::1:assumed-role/x is not authorized to perform: sso-oauth:CreateTokenWithIAM" }, { status: 403 })
+            if (body.refreshToken === "blocked") return new Response("<h1>Forbidden by your network</h1>", { status: 403 })
             if (!String(body.refreshToken).startsWith("refresh-")) return Response.json({ error: "invalid_grant" }, { status: 400 })
             return Response.json(tokens(++state.refreshes))
           }

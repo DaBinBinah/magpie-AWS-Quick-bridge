@@ -9,6 +9,7 @@ import { join } from "node:path"
 import { importLink } from "../gateway/ccswitch.mjs"
 import { createGateway, listen, quickModel } from "../gateway/server.mjs"
 import { plist } from "../gateway/service.mjs"
+import { turnEvents } from "../gateway/sse.mjs"
 import * as store from "../gateway/store.mjs"
 import * as oauth from "../plugin/oauth.mjs"
 import { browserSignIn } from "../plugin/login.mjs"
@@ -221,6 +222,24 @@ describe("Anthropic Messages (Claude Code)", () => {
     const hidden = await (await call("/v1/messages", { ...body, thinking: { type: "adaptive", display: "omitted" } })).json()
     expect(hidden.content).toEqual([{ type: "text", text: "done" }])
     mock.state.script = null
+  })
+
+  test("Claude Code's web search is done by Amazon Quick's", async () => {
+    const user = { role: "user", content: "Perform a web search for the query: bun" }
+    await call("/v1/messages", { model: "claude-haiku-4-5", max_tokens: 100, tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 8 }], messages: [user] })
+    expect(mock.state.turns.at(-1)).toMatchObject({ agent_mode: "fast", web_search_enabled: true })
+    // its own WebSearch tool, in the main conversation, is the client's
+    const own = { name: "WebSearch", description: "", input_schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } }
+    await call("/v1/messages", { model: "smart", max_tokens: 100, tools: [own], messages: [user] })
+    expect(mock.state.turns.at(-1).web_search_enabled).toBe(false)
+    await call("/v1/responses", { model: "smart", tools: [{ type: "web_search" }, { type: "function", name: "web_search_docs", parameters: { type: "object" } }], input: "x" })
+    expect(mock.state.turns.at(-1).web_search_enabled).toBe(true)
+  })
+
+  test("a comment line in a stream is a sign of life, not text", async () => {
+    const seen = []
+    for await (const e of turnEvents(new Response(': waiting\n\ndata: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'))) seen.push(e.type)
+    expect(seen).toEqual(["waiting", "text", "done"])
   })
 
   test("tokens are estimated, errors are Anthropic's", async () => {

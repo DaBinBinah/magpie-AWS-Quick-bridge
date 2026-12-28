@@ -3,11 +3,15 @@
 // are magpie's, so a request is tried once and a failure is answered with a
 // status magpie can act on.
 
-import { UPSTREAM_PROMPT_OVERRIDE, isSystemMessage, languageNote, lastUserText, promptBlocks, systemText, titleFor, uuid } from "./messages.mjs"
+import { UPSTREAM_PROMPT_OVERRIDE, callId, isSystemMessage, languageNote, lastUserText, promptBlocks, systemText, titleFor, uuid } from "./messages.mjs"
 import * as files from "./files.mjs"
 import * as qbs from "./qbs.mjs"
 import { ThreadStore, digest, messageKey } from "./threads.mjs"
-import { BridgeStream, TOOL_DETAILS, TOOL_REMINDER, argumentProblems, buildToolBridgePrompt, parseClientToolCalls, parseToolChoice, refusesTools, requestedToolNames, toolIndex, toolReminder, toolSchemas } from "./toolbridge.mjs"
+import { BridgeStream, nativeCall } from "./calls.mjs"
+import { SourcesFilter } from "./citations.mjs"
+import { partInput, plan } from "./parts.mjs"
+import { isReview, review } from "./review.mjs"
+import { TOOL_DETAILS, argumentProblems, askAgain, buildToolBridgePrompt, parseToolChoice, refusesTools, requestedToolNames, salvageNote, searches, toolIndex, toolReminder, toolSchemas } from "./toolbridge.mjs"
 import { UpstreamError, chat, frameBytes, sessionFromAuth, userMessage } from "./upstream.mjs"
 import { isGatewayProvider } from "./wire.mjs"
 
@@ -24,7 +28,7 @@ export function mapModel(model, fallback) {
   return AGENT_MODES.includes(m) ? m : fallback
 }
 
-const EFFORTS = { none: "off", off: "off", disabled: "off", false: "off", minimal: "low", low: "low", med: "medium", medium: "medium" }
+const EFFORTS = { none: "off", off: "off", disabled: "off", false: "off", minimal: "low", low: "low", med: "medium", medium: "medium", xhigh: "max", max: "max" }
 
 // The reasoning effort a request asked for, as Amazon Quick's
 // thinking_effort; the option's value when it asked for none. magpie's
@@ -81,6 +85,9 @@ const span = (secs) => {
 // does when an allowance is used up, in words that are not known.
 export const refused = (error) => error instanceof UpstreamError && (error.kind === "upstream" || error.kind === "usage_limit" || (error.kind === "handshake" && error.status === 429))
 
+const blockedMessage = (error) =>
+  `Amazon Quick's content check refused this message (${error.message}). The conversation is kept: put it in other words, or go on with another message, and the refused one is left out.`
+
 // The answer for a turn that failed before anything was sent. `spent` is
 // the account's used-up allowance (qbs.spentAllowance), when it has one.
 export function failureResponse(error, spent = null) {
@@ -104,7 +111,7 @@ export function failureResponse(error, spent = null) {
   if (error.kind === "timeout") return errorResponse(504, "upstream_timeout", error.message)
   if (error.kind === "too_large")
     return errorResponse(400, "context_length_exceeded", `the request does not fit Amazon Quick's 64 KB message limit (${error.message})`)
-  if (error.kind === "blocked") return errorResponse(400, "content_filter", error.message)
+  if (error.kind === "blocked") return errorResponse(400, "content_filter", blockedMessage(error))
   if (error.kind === "stalled") return errorResponse(422, "invalid_request_error", error.message)
   if (error.kind === "upstream" && THROTTLED.test(error.message)) return errorResponse(429, "rate_limit_exceeded", error.message)
   return errorResponse(502, "upstream_error", error.message)
@@ -121,6 +128,7 @@ const wireToolCall = (r, index) => ({
 // is the turn as a new thread would get it, before it is fitted to a frame.
 export function prepare(body, cfg, threadId, effort = "") {
   if (!body || typeof body !== "object") throw new Error("the request body is not a JSON object")
+  const convention = cfg.toolConvention
   if (Number(body.n) > 1) throw new Error("n > 1 is not supported")
   const messages = Array.isArray(body.messages) ? body.messages : []
   const convo = messages.filter((m) => !isSystemMessage(m))
@@ -135,7 +143,7 @@ export function prepare(body, cfg, threadId, effort = "") {
   const said = new Map()
   const tools = (detail) => {
     if (said.has(detail)) return said.get(detail)
-    const prompt = buildToolBridgePrompt(body.tools, body.functions, choice.mode, choice.name, parallel, detail)
+    const prompt = buildToolBridgePrompt(body.tools, body.functions, choice.mode, choice.name, parallel, detail, convention)
     said.set(detail, prompt && language ? prompt + "\n\n" + language : prompt)
     return said.get(detail)
   }
@@ -143,14 +151,21 @@ export function prepare(body, cfg, threadId, effort = "") {
   const system = systemText(messages)
   const custom = (toolsPrompt) => [system, UPSTREAM_PROMPT_OVERRIDE, toolsPrompt].filter(Boolean).join("\n\n")
   const model = mapModel(body.model, cfg.defaultModel)
+  const bridgeAllowed = choice.mode === "function" && choice.name ? new Set([choice.name]) : allowed
+  const schemas = toolSchemas(body)
+  // Amazon Quick's own web search: as the request or the option says, and
+  // otherwise when the client asks for its service's (web_search_options),
+  // or brings no search tool of its own
+  const webSearch = typeof body.web_search_enabled === "boolean" ? body.web_search_enabled : cfg.webSearch ?? (!!body.web_search_options || !searches(allowed))
   return {
     model,
     allowed,
     choice,
     parallel,
     bridge: bridgePrompt !== "",
-    bridgeAllowed: choice.mode === "function" && choice.name ? new Set([choice.name]) : allowed,
-    schemas: toolSchemas(body),
+    bridgeAllowed,
+    schemas,
+    reminder: (index) => toolReminder(index, convention),
     stream: body.stream === true,
     includeUsage: body.stream_options?.include_usage === true,
     convo,
@@ -164,14 +179,22 @@ export function prepare(body, cfg, threadId, effort = "") {
       threadId,
       title: titleFor(lastUserText(messages)),
       systemPrompt: custom(bridgePrompt),
-      reminder: bridgePrompt ? TOOL_REMINDER : "",
+      reminder: bridgePrompt ? toolReminder("", convention) : "",
       thinkingEffort: thinkingEffort(body, cfg.thinkingEffort, effort),
-      webSearch: typeof body.web_search_enabled === "boolean" ? body.web_search_enabled : cfg.webSearch === true,
+      webSearch,
+      // see upstream.mjs: whether a call through Amazon Quick's own channel
+      // is one of the client's
+      ...(bridgePrompt ? { clientCall: (name, args) => nativeCall(name, args, { allowed: bridgeAllowed, schemas, webSearch }) } : {}),
     },
   }
 }
 
 const threads = new ThreadStore()
+
+// Has the threads kept in `file` between runs (threads.mjs).
+export const keepThreads = (file) => threads.keepIn(file)
+
+const LEFT_OUT = "[Some earlier messages are left out here to keep the conversation short enough.]"
 
 function middleCut(text, keep) {
   if (text.length <= keep) return text
@@ -192,27 +215,58 @@ function longestFit(text, fits) {
   return middleCut(text, low)
 }
 
+// The messages Amazon Quick's content check refused before (`refused`, their
+// keys) are left out once something newer is there to go on with: sent
+// again, they would have the next message refused as well.
+function withheld(messages, refused) {
+  if (!refused?.size) return messages
+  const is = messages.map((m) => refused.has(messageKey(m)))
+  if (is.every(Boolean)) return messages
+  return messages.map((m, i) => {
+    if (!is[i]) return m
+    const what = m?.role === "tool" || m?.role === "function" ? "This result" : "An earlier message of mine"
+    return { ...m, content: `[${what} was left out: Amazon Quick's content check refused it.]` }
+  })
+}
+
 // What is sent for a turn: for a new thread the whole conversation, for a
-// continued one (`thread`) the messages that are new. It is made to fit one
-// message: the tools are described more briefly, then the instructions are
-// shortened, then what is too long goes into an attachment the model is told
-// to read, and where that cannot be done the oldest parts are cut. Images
-// and files of the new messages are attached, those given by address
-// downloaded first.
-export async function compose(turn, { auth, cfg, session, thread, threadId, signal, upload = qbs.upload, download = files.download }) {
+// continued one (`thread`) the messages after the `have` it holds. It is
+// made to fit one message: the tools are described more briefly, then the
+// instructions are shortened. What is still too long goes ahead in parts
+// (`parts`, turns to send before `input`; parts.mjs), and only where that
+// cannot be done the oldest is left out. Images and files of the new
+// messages are attached, those given by address downloaded first.
+export async function compose(turn, { auth, cfg, session, thread, have = thread?.keys.length ?? 0, threadId, signal, refused, upload = qbs.upload, download = files.download }) {
   const gateway = isGatewayProvider(session.provider)
   const attachable = cfg.attachments && !gateway
   const found = []
-  let fresh = turn.convo.slice(thread ? thread.keys.length : 0)
+  let fresh = withheld(turn.convo.slice(have), refused)
   if (attachable) fresh = await files.fetchRemote(fresh, { signal, download })
   let blocks = promptBlocks(fresh, { all: turn.convo, files: attachable ? found : undefined })
+  // turns of the conversation this thread did not answer: another model did,
+  // or the reply was cut off
+  if (thread && fresh.some((m) => m?.role === "assistant")) blocks = ["[Note from my agent: since your last reply here, the conversation went on as follows.]", ...blocks]
   // what was wrong with the calls of the thread's last reply, which the
   // client may have run anyway
   if (thread?.problems) blocks = [thread.problems, ...blocks]
+  if (thread?.salvaged) blocks = [thread.salvaged, ...blocks]
   const input = { ...turn.input, threadId, resume: !!thread, prompt: blocks.join("\n\n") }
   const limit = cfg.maxFrameBytes
-  const size = () => frameBytes(gateway, userMessage(session, cfg, input))
-  const fits = () => !limit || size() <= limit
+  const size = (value = input) => frameBytes(gateway, userMessage(session, cfg, value))
+  const fits = (value) => !limit || size(value) <= limit
+
+  // files go up first, so that what names them is counted with the rest
+  const attach = async (name, mimeType, bytes) => {
+    const file = await upload(auth, { name, mimeType, bytes, threadId }, { signal })
+    input.attachments = [...(input.attachments ?? []), file]
+  }
+  for (const file of found.slice(-10)) {
+    try {
+      await attach(file.name, file.mimeType, Buffer.from(file.base64, "base64"))
+    } catch (e) {
+      if (signal?.aborted) throw e
+    }
+  }
 
   // the thread keeps the instructions it was given, in the form that
   // fitted: they go again only when the caller's own changed
@@ -222,17 +276,14 @@ export async function compose(turn, { auth, cfg, session, thread, threadId, sign
   const asked = digest(turn.input.systemPrompt)
   const due = turn.bridge && thread && (thread.drifted || (cfg.toolSpecEvery > 0 && thread.since + 1 >= cfg.toolSpecEvery))
   if (thread && thread.custom === asked && !due) input.systemPrompt = ""
-  const instructed = input.systemPrompt !== ""
-  if (turn.bridge && !instructed) input.reminder = toolReminder(turn.index)
-  if (!fits() && instructed) {
-    // a short message is sent whole beside the instructions; a long one
-    // gives way, and the instructions may take half of what can be sent
-    const prompt = input.prompt
+  let instructed = input.systemPrompt !== ""
+  if (turn.bridge && !instructed) input.reminder = turn.reminder(turn.index)
+
+  // The instructions made to take no more than `room` beside `prompt`.
+  const instruct = (prompt, room) => {
     input.systemPrompt = ""
-    const short = size() <= limit / 2
-    if (!short) input.prompt = ""
+    input.prompt = prompt
     const bare = size()
-    const room = short ? limit : limit / 2
     const set = (system, detail) => ((input.systemPrompt = [system, UPSTREAM_PROMPT_OVERRIDE, turn.tools(detail)].filter(Boolean).join("\n\n")), size())
     // the tools said as fully as leaves the caller's instructions whole, or
     // as takes half of the room at most, the instructions then shortened
@@ -240,12 +291,54 @@ export async function compose(turn, { auth, cfg, session, thread, threadId, sign
     const whole = (detail) => set(turn.system, detail) <= room
     const detail = TOOL_DETAILS.find((d) => whole(d) || set("", d) - bare <= (room - bare) / 2) ?? TOOL_DETAILS.at(-1)
     if (!whole(detail)) set(longestFit(turn.system, (cut) => set(cut, detail) <= room), detail)
-    input.prompt = prompt
   }
 
-  const attachments = []
-  const attach = async (name, mimeType, bytes) => attachments.push(await upload(auth, { name, mimeType, bytes, threadId }, { signal }))
-  if (!fits() && cfg.attachments && !gateway) {
+  let parts = []
+  if (!fits() && cfg.longContext === "split") {
+    const prompt = input.prompt
+    const given = instructed ? turn.reminder("") : input.reminder
+    const alone = size({ ...input, systemPrompt: "" })
+    if (instructed && alone <= limit / 2) instruct(prompt, limit)
+    if (!fits()) {
+      // the parts come with an instruction of their own, in place of the
+      // thread's: the last message says it all again
+      if (turn.bridge) input.reminder = turn.reminder("")
+      instruct("", limit * 0.6)
+      const part = (cut) => fits(partInput(threadId, 99, cut, true))
+      const last = (cut) => fits({ ...input, prompt: cut })
+      let text = blocks
+      // a long history first loses the middle of its old tool results
+      let cut = text.length > 1 ? plan(text.join("\n\n"), { last, part, max: 4 }) : null
+      if (!cut) {
+        const old = Math.max(1, text.length - 12)
+        text = text.map((b, i) => (i < old && /^(?:Tool|Function) result\b/.test(b) ? middleCut(b, 3000) : b))
+        cut = plan(text.join("\n\n"), { last, part })
+      }
+      // then its oldest messages, but not what it all began with
+      for (let rest = text.slice(1); !cut && rest.length > 1; ) {
+        rest = rest.slice(Math.ceil(rest.length / 6))
+        cut = plan([text[0], LEFT_OUT, ...rest].join("\n\n"), { last, part })
+      }
+      if (cut) {
+        parts = cut.ahead.map((piece, i) => partInput(threadId, i + 1, piece, !!thread || i > 0))
+        input.prompt = cut.last
+        input.resume = true
+        instructed = true
+      } else {
+        input.prompt = prompt
+        input.reminder = given
+      }
+    }
+  }
+  if (!fits() && instructed) {
+    // a short message is sent whole beside the instructions; a long one
+    // gives way, and the instructions may take half of what can be sent
+    const prompt = input.prompt
+    const short = size({ ...input, systemPrompt: "" }) <= limit / 2
+    instruct(short ? prompt : "", short ? limit : limit / 2)
+    input.prompt = prompt
+  }
+  if (!fits() && cfg.longContext === "attach" && attachable) {
     // the newest message stays in the frame when it is short
     const last = blocks.length > 1 && blocks.at(-1).length <= 6000 ? blocks.at(-1) : ""
     const long = (last ? blocks.slice(0, -1) : blocks).join("\n\n")
@@ -262,56 +355,49 @@ export async function compose(turn, { auth, cfg, session, thread, threadId, sign
       if (signal?.aborted) throw e
     }
   }
-  if (!fits()) {
+  if (!fits() && !parts.length) {
     const set = () => ((input.prompt = blocks.join("\n\n")), fits())
     for (let i = 0; i < blocks.length - 1 && !set(); i++) blocks[i] = middleCut(blocks[i], 1500)
-    while (blocks.length > 1 && !set()) blocks.shift()
+    // what the conversation began with is kept the longest
+    while (blocks.length > 2 && !set()) blocks.splice(1, 1)
+    if (blocks.length > 1 && !set()) blocks.shift()
     if (!set()) blocks[0] = longestFit(blocks[0], (cut) => ((blocks[0] = cut), set()))
     set()
   }
-  for (const file of found.slice(-10)) {
-    try {
-      await attach(file.name, file.mimeType, Buffer.from(file.base64, "base64"))
-    } catch (e) {
-      if (signal?.aborted) throw e
-    }
-  }
-  if (attachments.length) input.attachments = attachments
   if (!fits()) throw new UpstreamError("too_large", `${size()} bytes after shortening, over ${limit}`)
-  return { input, custom: instructed ? asked : thread?.custom ?? "", instructed }
+  return { input, parts, custom: instructed ? asked : thread?.custom ?? "", instructed }
 }
 
 // What a continued thread is told on its next turn: how many turns ago it
 // was given its instructions, whether it answered tool results without a
-// call, and what was wrong with the arguments of the calls it made.
-function afterTurn(turn, thread, composed, text) {
+// call, and what was wrong with the calls it made.
+function afterTurn(turn, thread, have, composed, { raw, calls, native, broken }) {
   if (!turn.bridge) return {}
-  let calls = parseClientToolCalls(text, turn.bridgeAllowed, turn.schemas).replies
-  if (!turn.parallel) calls = calls.slice(0, 1)
-  const fresh = turn.convo.slice(thread ? thread.keys.length : 0)
+  const fresh = turn.convo.slice(have)
   const found = calls.flatMap((c) => argumentProblems(c, turn.schemas.get(c.name)).map((p) => `${c.name}: ${p}`))
+  const notes = [
+    found.length ? `in your last reply, ${found.join("; ")}. Check each call's arguments against the tool's parameters before calling it again.` : "",
+    calls.length && broken.length ? `one more tool call in your last reply could not be read and was not run: ${broken[0]}.` : "",
+  ].filter(Boolean)
   return {
     since: composed.instructed ? 0 : (thread?.since ?? 0) + 1,
     // or one that speaks of the call marker, or refuses as Amazon Quick,
     // without making a call: it has likely lost sight of the tools
-    drifted: !calls.length && (fresh.some((m) => m?.role === "tool") || /client_tool_call/i.test(text) || refusesTools(text)),
-    problems: found.length
-      ? `[Note from my agent: in your last reply, ${found.join("; ")}. Check each call's arguments against the tool's parameters before calling it again.]`
-      : "",
+    drifted: !calls.length && (fresh.some((m) => m?.role === "tool") || /client_tool_call|need_tool/i.test(raw) || refusesTools(raw)),
+    problems: notes.map((n) => `[Note from my agent: ${n}]`).join("\n"),
+    salvaged: native.length ? salvageNote(native) : "",
   }
 }
 
 async function complete(turn, run) {
   let reasoning = ""
+  let text = ""
   const res = await run((event) => {
     if (event.type === "reasoning") reasoning += event.text
+    else if (event.type === "text") text += event.text
   })
-  let text = res.text
-  let calls = []
-  if (turn.bridge) {
-    ;({ text, replies: calls } = parseClientToolCalls(text, turn.bridgeAllowed, turn.schemas))
-    if (!turn.parallel) calls = calls.slice(0, 1)
-  }
+  const calls = res.calls
+  if (calls.length) text = text.trim()
   if (!text.trim() && !calls.length) return errorResponse(502, "upstream_error", "upstream returned no text or tool calls")
   const message = { role: "assistant", content: text.trim() ? text : null }
   if (reasoning) message.reasoning_content = reasoning
@@ -331,7 +417,11 @@ async function complete(turn, run) {
 // (and magpie can move on to another account). A turn that has written
 // nothing after `headerWaitMs` is answered then, with an open stream: the
 // refusals come within seconds, and an agent left without an answer for
-// minutes gives the request up.
+// minutes gives the request up. While nothing is written, as when a long
+// tool call is held back until it is whole, a comment line now and then
+// keeps the connection from being taken for a dead one.
+const QUIET_MS = 15_000
+
 function stream(turn, run, abort, headerWaitMs = 0) {
   const encoder = new TextEncoder()
   let controller
@@ -345,11 +435,16 @@ function stream(turn, run, abort, headerWaitMs = 0) {
     },
     cancel() {
       closed = true
+      clearTimeout(quiet)
       abort.abort()
     },
   })
+  let quiet = null
   const raw = (payload) => {
     if (closed) return
+    clearTimeout(quiet)
+    quiet = setTimeout(() => started && raw(": waiting\n\n"), QUIET_MS)
+    quiet.unref?.()
     controller.enqueue(encoder.encode(typeof payload === "string" ? payload : `data: ${JSON.stringify(payload)}\n\n`))
   }
   const base = () => ({ id: turn.id, object: "chat.completion.chunk", created: turn.created, model: turn.model })
@@ -367,6 +462,7 @@ function stream(turn, run, abort, headerWaitMs = 0) {
   }
   const end = () => {
     raw("data: [DONE]\n\n")
+    clearTimeout(quiet)
     if (!closed) controller.close()
     closed = true
   }
@@ -393,32 +489,27 @@ function stream(turn, run, abort, headerWaitMs = 0) {
     if (held) write(held)
     held = ""
   }
-  const bridge = turn.bridge ? new BridgeStream(turn.bridgeAllowed, text, turn.schemas) : null
 
   run((event) => {
     if (!event.text) return
-    if (event.type === "reasoning") return chunk({ reasoning_content: event.text })
-    if (event.type !== "text") return
-    if (bridge) bridge.push(event.text)
-    else text(event.text)
+    if (event.type === "reasoning") chunk({ reasoning_content: event.text })
+    else if (event.type === "text") text(event.text)
   })
-    .then((res) => {
-      let calls = bridge ? bridge.finish() : []
+    .then(({ calls, usage }) => {
       release()
-      if (!turn.parallel) calls = calls.slice(0, 1)
       if (!sawText && !calls.length) throw new UpstreamError("upstream", "upstream returned no text or tool calls")
       calls.forEach((c, i) => chunk({ tool_calls: [wireToolCall(c, i)] }))
       chunk({}, calls.length ? "tool_calls" : "stop")
       if (turn.includeUsage) {
-        raw({ id: turn.id, object: "chat.completion.chunk", created: turn.created, model: turn.model, choices: [], usage: usageBody(res.usage) })
+        raw({ id: turn.id, object: "chat.completion.chunk", created: turn.created, model: turn.model, choices: [], usage: usageBody(usage) })
       }
       end()
     })
     .catch((error) => {
       clearTimeout(waiting)
       if (!started) return first.reject(error)
-      const kind = error?.kind === "stalled" ? "invalid_request_error" : "upstream_error"
-      raw({ error: { message: String(error?.message ?? error), type: kind, code: kind } })
+      const kind = { stalled: "invalid_request_error", blocked: "content_filter" }[error?.kind] ?? "upstream_error"
+      raw({ error: { message: error?.kind === "blocked" ? blockedMessage(error) : String(error?.message ?? error), type: kind, code: kind } })
       end()
     })
 
@@ -456,26 +547,65 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
   // when the cell is not known or does not take the connection
   const tenantHost = session.wsHost
   if (isGatewayProvider(session.provider)) session.wsHost = (await qbs.cellHost(auth, abort.signal).catch(() => "")) || tenantHost
-  const send = (input, onEvent) =>
-    chat({ session, cfg, input, signal: abort.signal, onEvent }).catch((e) => {
+  // when a turn was told to stop: once Amazon Quick has ended it
+  let stopping
+  const send = (input, onEvent) => {
+    const go = () => chat({ session, cfg, input, signal: abort.signal, onEvent, onStop: (ended) => (stopping = ended) })
+    return go().catch((e) => {
       const refusedDial = e instanceof UpstreamError && e.kind === "handshake" && e.status !== 401 && e.status !== 403
       if (session.wsHost === tenantHost || !refusedDial || abort.signal.aborted) throw e
       qbs.forgetCell(auth)
       session.wsHost = tenantHost
-      return chat({ session, cfg, input, signal: abort.signal, onEvent })
+      return go()
     })
+  }
   const account = `${auth?.tenantUrl}|${auth?.accountId}`
+  const answer = (run) => (turn.stream ? stream(turn, run, abort, cfg.headerWaitMs) : complete(turn, run))
+  // a thread that was told the allowance is used up is not gone on with
+  const allowed = (res) => {
+    if (usageLimitReply(res.text)) throw new UpstreamError("usage_limit", `it answered "${res.text.trim()}"`)
+    return res
+  }
+
+  if (isReview(body)) {
+    try {
+      return await answer(async (onEvent) => {
+        const res = await review({ body, input: turn.input, cfg, session, scope: `${account}|${conversation}`, send: async (input) => allowed(await send(input)) })
+        settle()
+        onEvent({ type: "text", text: res.text })
+        return { calls: [], usage: res.usage }
+      })
+    } catch (e) {
+      settle()
+      if (signal?.aborted) throw e
+      return failureResponse(e, refused(e) ? await qbs.spent(auth) : null)
+    }
+  }
+
   const keys = turn.convo.map(messageKey)
   // a request without tools (a title, a check on whether the task is done)
   // is a side request: it does not take the thread of the turns with tools
   const lane = turn.allowed.size ? "tools" : "plain"
-  const attempt = async (thread) => {
+  const attempt = async (thread, have) => {
+    // the thread the conversation had, to give back when the turn fails
+    const original = thread
     let threadId = thread?.id ?? uuid()
     let composed
+    const make = async (how = cfg) =>
+      (composed = await compose(turn, { auth, cfg: how, session, thread, have, threadId, signal: abort.signal, refused: threads.refused(account, conversation) }))
+    // the conversation goes, whole, to a new thread instead
+    const anew = (how) => {
+      thread = null
+      have = 0
+      threadId = uuid()
+      return make(how)
+    }
     try {
-      composed = await compose(turn, { auth, cfg, session, thread, threadId, signal: abort.signal })
+      // the turn before may still be coming to its end there
+      await thread?.ready
+      await make()
     } catch (e) {
-      threads.drop(thread)
+      threads.release(original)
       throw e
     }
     const isMidStreamCutoff = (e) => {
@@ -487,32 +617,73 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
     const run = async (onEvent) => {
       let heard = false
       let sawText = false
+      let said = false
       let reasoning = ""
+      // what the model writes goes to the user without its tool calls and
+      // without Amazon Quick's source tags
+      const sources = new SourcesFilter((text) => {
+        said ||= text.trim() !== ""
+        onEvent({ type: "text", text })
+      })
+      const write = (text) => sources.push(text)
+      const bridge = turn.bridge ? new BridgeStream(turn.bridgeAllowed, write, turn.schemas) : null
       const listen = (event) => {
-        if (event?.text) {
-          heard = true
-          if (event.type === "reasoning") reasoning += event.text
-          else if (event.type === "text") sawText = true
+        if (!event?.text) return
+        heard = true
+        if (event.type === "reasoning") {
+          reasoning += event.text
+          onEvent(event)
+        } else if (event.type === "text") {
+          sawText = true
+          if (bridge) bridge.push(event.text)
+          else write(event.text)
         }
-        onEvent(event)
       }
-      const sendTurn = (input = composed.input) =>
-        send(input, listen).catch(async (e) => {
+      // sends what was composed: the parts that go ahead, then the turn
+      const deliver = async () => {
+        let ahead = 0
+        try {
+          for (const part of composed.parts) {
+            allowed(await send(part))
+            ahead++
+          }
+        } catch (e) {
+          // a part that was not taken: the conversation is made short enough
+          // for one message instead
+          if (abort.signal.aborted || (e instanceof UpstreamError && (e.kind === "handshake" || e.kind === "usage_limit"))) throw e
+          ahead = 0
+          await anew({ ...cfg, longContext: "trim" })
+        }
+        try {
+          return await send(composed.input, listen)
+        } catch (e) {
           // refused as too large although it was measured to fit: nothing
           // was taken, so it is sent once more, made smaller
-          if (input !== composed.input || !(e instanceof UpstreamError) || e.kind !== "too_large" || !cfg.maxFrameBytes) throw e
-          const smaller = { ...cfg, maxFrameBytes: Math.floor(cfg.maxFrameBytes * 0.7) }
-          composed = await compose(turn, { auth, cfg: smaller, session, thread, threadId, signal: abort.signal })
+          if (!(e instanceof UpstreamError) || e.kind !== "too_large" || !cfg.maxFrameBytes) throw e
+          const smaller = { ...cfg, maxFrameBytes: Math.floor(cfg.maxFrameBytes * 0.7), longContext: ahead ? "trim" : cfg.longContext }
+          await (ahead ? anew(smaller) : make(smaller))
+          for (const part of composed.parts) allowed(await send(part))
           return send(composed.input, listen)
-        })
+        }
+      }
+      // a message to the thread the reply so far is in
+      const follow = (prompt) => ({
+        ...composed.input,
+        threadId,
+        resume: true,
+        systemPrompt: "",
+        attachments: undefined,
+        reminder: turn.bridge ? turn.reminder(turn.index) : "",
+        prompt,
+      })
       const sendWithContinuation = async () => {
         const maxCont = cfg.streamContinuations ?? 1
         const stallMs = cfg.thinkOnlyStallMs ?? 4 * 60_000
-        let current = composed.input
+        let current = null
         for (let cont = 0; ; cont++) {
           const startedAt = Date.now()
           try {
-            return await sendTurn(current)
+            return await (current ? send(current, listen) : deliver())
           } catch (e) {
             // Mid-turn server cutoff after reasoning only (Quick's per-turn
             // output cap): continue once on the same thread from the tail of
@@ -522,22 +693,10 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
             if (!reasoningOnly) throw e
             if (cont < maxCont) {
               const tail = reasoning.slice(-3500).trim()
-              const note = "\n\n[Upstream stream interrupted — resuming from where reasoning left off…]\n\n"
-              reasoning += note
-              listen({ type: "reasoning", text: note })
-              current = {
-                ...composed.input,
-                threadId,
-                resume: true,
-                systemPrompt: "",
-                attachments: undefined,
-                reminder: turn.bridge ? toolReminder(turn.index) : "",
-                prompt: [
-                  "The previous reply was cut off before finishing. Here is where you left off:",
-                  tail,
-                  "Please continue directly from this point and provide your response or tool request.",
-                ].join("\n\n"),
-              }
+              listen({ type: "reasoning", text: "\n\n[Upstream stream interrupted — resuming from where reasoning left off…]\n\n" })
+              current = follow(
+                ["The previous reply was cut off before finishing. Here is where you left off:", tail, "Please continue directly from this point and provide your response or tool request."].join("\n\n"),
+              )
               continue
             }
             const elapsed = Date.now() - startedAt
@@ -551,40 +710,88 @@ export async function chatCompletions({ body, auth, cfg, signal, conversation = 
           }
         }
       }
+
+      // The calls of the reply, those made through Amazon Quick's own channel
+      // among them. When it only had one that could not be read, the model is
+      // asked for it again: the client would see a turn that ends in the
+      // middle of the work. What it writes then is a call, or its answer.
+      const read = async (res) => {
+        let native = res.nativeCalls ?? []
+        let calls = bridge?.finish() ?? []
+        let broken = bridge?.broken ?? []
+        let raw = res.text
+        const usage = { ...res.usage }
+        native = native.filter((n) => !calls.some((c) => c.name === n.name && c.arguments === n.arguments))
+        for (let again = 0; !calls.length && !native.length && broken.length && again < (cfg.toolRetries ?? 1) && !abort.signal.aborted; again++) {
+          let text = ""
+          const reader = new BridgeStream(turn.bridgeAllowed, (t) => (text += t), turn.schemas)
+          let next
+          try {
+            next = await send(follow(askAgain(broken)), (event) => {
+              if (event.type === "text") reader.push(event.text)
+              else if (event.type === "reasoning") onEvent(event)
+            })
+          } catch (e) {
+            if (abort.signal.aborted) throw e
+            break
+          }
+          usage.completion += next.usage.completion
+          Object.assign(usage, { prompt: next.usage.prompt, cacheRead: next.usage.cacheRead, cacheWrite: next.usage.cacheWrite, model: next.usage.model || usage.model })
+          usage.total = usage.prompt + usage.cacheRead + usage.cacheWrite + usage.completion
+          raw = next.text
+          calls = reader.finish()
+          native = next.nativeCalls ?? []
+          broken = reader.broken
+          if (!calls.length && !native.length && text.trim()) write((said ? "\n\n" : "") + text.trim())
+        }
+        const all = [...calls, ...native.map((c) => ({ id: callId(), ...c }))]
+        const lost = !all.length && broken.length ? broken[0] : ""
+        if (lost) write(`${said ? "\n\n" : ""}[A tool call in this reply could not be read (${lost}), so it was not run. Send another message to go on.]`)
+        sources.finish()
+        return { raw, usage, native, broken, calls: turn.parallel ? all : all.slice(0, 1) }
+      }
+
       try {
         const res = await sendWithContinuation().catch(async (e) => {
           // Amazon Quick's guardrail now and then turns down an ordinary
           // request that passes when sent again: while nothing of the turn
           // has been passed on, it is sent once more, whole, to a new thread
           if (!(e instanceof UpstreamError) || e.kind !== "blocked" || heard || abort.signal.aborted) throw e
-          threads.drop(thread)
-          thread = null
-          threadId = uuid()
-          composed = await compose(turn, { auth, cfg, session, thread, threadId, signal: abort.signal })
+          await anew()
           return sendWithContinuation()
         })
-        // a thread that was told the allowance is used up is not gone on with
-        if (usageLimitReply(res.text)) throw new UpstreamError("usage_limit", `it answered "${res.text.trim()}"`)
-        if (cfg.stateful) threads.commit({ id: threadId, account, session: conversation, lane, custom: composed.custom, ...afterTurn(turn, thread, composed, res.text) }, keys)
+        const out = await read(allowed(res))
+        if (original && original.id !== threadId) threads.drop(original)
+        if (cfg.stateful)
+          threads.commit(
+            { id: threadId, account, session: conversation, lane, custom: composed.custom, ready: stopping, ...afterTurn(turn, thread, have, composed, out) },
+            keys,
+          )
         settle()
-        return res
+        return out
       } catch (e) {
-        threads.drop(thread)
+        if (e?.kind === "blocked") threads.refuse(account, conversation, keys.slice(keys.lastIndexOf("assistant") + 1))
+        // what the thread held before, it holds still, unless parts of this
+        // turn went into it; one that was told the allowance is used up is
+        // not gone on with
+        const own = original?.id === threadId
+        if (own && (composed.parts.length || e?.kind === "usage_limit")) threads.drop(original)
+        else threads.release(original, { failed: own && e instanceof UpstreamError && !["handshake", "blocked"].includes(e.kind), ready: stopping })
         throw e
       }
     }
-    return turn.stream ? stream(turn, run, abort, cfg.headerWaitMs) : complete(turn, run)
+    return answer(run)
   }
 
-  const thread = cfg.stateful ? threads.match(account, conversation, keys, lane) : null
+  const found = cfg.stateful ? threads.match(account, conversation, keys, lane) : null
   try {
     try {
-      return await attempt(thread)
+      return await attempt(found?.thread ?? null, found?.have ?? 0)
     } catch (e) {
       // a thread Amazon Quick no longer takes: the conversation starts a
       // new one, sent whole (a turned-down turn was already sent so)
-      if (!thread || signal?.aborted || (e instanceof UpstreamError && (e.kind === "handshake" || e.kind === "usage_limit" || e.kind === "blocked" || e.kind === "stalled"))) throw e
-      return await attempt(null)
+      if (!found || signal?.aborted || (e instanceof UpstreamError && (e.kind === "handshake" || e.kind === "usage_limit" || e.kind === "blocked" || e.kind === "stalled"))) throw e
+      return await attempt(null, 0)
     }
   } catch (e) {
     settle()

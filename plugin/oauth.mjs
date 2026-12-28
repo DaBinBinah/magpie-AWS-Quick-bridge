@@ -354,6 +354,11 @@ export function sessionFields(base, tokens, info) {
 }
 
 const REFUSED = /invalid_(grant|client)|InvalidGrant|InvalidClient|UnauthorizedClient|unauthorized_client|ExpiredToken|expired/i
+// How the sign-in service turns down a renewal once the sign-in itself has
+// ended, some 30 days after it was made: HTTP 403, "not authorized to
+// perform: sso-oauth:CreateTokenWithIAM". A 403 that says something else (a
+// proxy, a firewall) is left to pass.
+const ENDED = /AccessDenied|CreateToken|not authorized to perform/i
 const expired = (message) => Object.assign(new Error(message), { signIn: "expired" })
 
 // Renews an account's tokens and returns its updated fields. A refresh the
@@ -384,6 +389,8 @@ export async function refresh(auth) {
   } catch (e) {
     // the identity provider refusing the refresh token or the registered
     // client; any other failure may pass, so the account is left alone
+    if (e instanceof HTTPError && e.status === 403 && ENDED.test(e.body))
+      throw expired("Amazon Quick: this sign-in has ended (Amazon Quick keeps one for about 30 days); sign in again")
     const refused = e instanceof HTTPError && (e.status === 401 || (e.status === 400 && REFUSED.test(e.body)))
     if (refused) throw expired(`Amazon Quick refused the sign-in; sign in again (${e.message})`)
     throw e

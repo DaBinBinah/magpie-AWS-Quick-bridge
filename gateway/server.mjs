@@ -9,11 +9,11 @@
 
 import { timingSafeEqual } from "node:crypto"
 import { createServer } from "node:http"
-import { MODES, chatCompletions, mapModel } from "../plugin/chat.mjs"
+import { MODES, chatCompletions, keepThreads, mapModel } from "../plugin/chat.mjs"
 import * as oauth from "../plugin/oauth.mjs"
 import * as qbs from "../plugin/qbs.mjs"
 import { MODEL_NAMES, accountModels, models, settings } from "../plugin/settings.mjs"
-import { conversationOf } from "../plugin/threads.mjs"
+import { conversationOf, threadsFile } from "../plugin/threads.mjs"
 import * as anthropic from "./anthropic.mjs"
 import * as responses from "./responses.mjs"
 
@@ -48,6 +48,7 @@ const route = (pathname) => pathname.replace(/\/+$/, "").replace(/^(\/v1)+(?=\/|
 export function createGateway({ apiKey, account, options = {}, log = () => {} }) {
   const cfg = settings(options)
   oauth.setEndpoints({ oidcBase: options.oidc_base, discoveryUrl: options.discovery_url, dataPlaneUrl: options.data_plane_url })
+  keepThreads(cfg.stateful && cfg.rememberThreads ? threadsFile("gateway") : "")
 
   // The account for a request, or the answer that says why there is none.
   async function signedIn(fail) {

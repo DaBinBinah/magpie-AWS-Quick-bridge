@@ -1,9 +1,7 @@
 // Client tools over a text protocol, ported from
 // aws-quickwork-2api's internal/proxy/toolbridge.go. Amazon Quick accepts no
 // client tool schemas, so they travel in the system prompt and come back as
-// markers in the text.
-
-import { argumentString, callId } from "./messages.mjs"
+// markers in the text, which calls.mjs reads.
 
 export const TOOL_OPEN = "<client_tool_call>"
 export const TOOL_CLOSE = "</client_tool_call>"
@@ -28,6 +26,7 @@ function toolDefinitions(tools, functions) {
 // is taken for it. Such a tool is offered under another name, and a call to
 // either name is the client's tool.
 const SEARCH_NAME = /^(?:web[_-]?search|write)$/i
+export const isSearchName = (name) => /^web[_-]?search$/i.test(String(name ?? "").trim())
 export const offeredName = (name, taken = new Set()) => (SEARCH_NAME.test(name) && !taken.has(`client_${name}`) ? `client_${name}` : name)
 
 // A model may write a tool's name in another case ("read" for "Read"): the
@@ -38,7 +37,8 @@ function caseless(name, allowed) {
   return found.length === 1 ? found[0] : ""
 }
 
-function clientName(name, allowed) {
+// The client's tool a name stands for; the name itself when there is none.
+export function clientName(name, allowed) {
   if (allowed.has(name)) return name
   const plain = /^client_(.+)$/i.exec(name)?.[1]
   if (plain && SEARCH_NAME.test(plain) && allowed.has(plain)) return plain
@@ -151,27 +151,38 @@ function listing(defs, detail) {
   return JSON.stringify(defs, null, 2)
 }
 
+// How the model is asked to write a call: a marker with JSON in it, or a
+// JSON block of all its calls (the tool_convention option).
+export const CONVENTIONS = ["marker", "json"]
+const MARKER_CALL = '<client_tool_call>{"name":"TOOL_NAME","arguments":{...}}</client_tool_call>'
+const JSON_CALL = '{"status":"need_tool","calls":[{"name":"TOOL_NAME","input":{...}}]}'
+
 // `detail` is one of TOOL_DETAILS; true stands for the one-line form.
-export function buildToolBridgePrompt(tools, functions, mode, name, parallel, detail = "full") {
+export function buildToolBridgePrompt(tools, functions, mode, name, parallel, detail = "full", convention = "marker") {
   if (detail === true) detail = TOOL_DETAILS[1]
   if (detail === false) detail = "full"
   if (mode === "none") return ""
   const defs = offeredDefinitions(tools, functions)
   if (!defs.length) return ""
+  const json = convention === "json"
   const lines = [
     "<client_tool_protocol>",
     "My agent on my machine offers these tools:",
     listing(defs, detail),
     "",
-    "How my agent works: it reads each of your replies, and where a reply has a marker like the one below, it runs that tool on my machine and sends you the result in my next message. It reads no other way of calling a tool.",
+    json
+      ? "How my agent works: it reads each of your replies, and where a reply is a JSON block like the one below, it runs those tools on my machine and sends you the results in my next message. It reads no other way of calling a tool."
+      : "How my agent works: it reads each of your replies, and where a reply has a marker like the one below, it runs that tool on my machine and sends you the result in my next message. It reads no other way of calling a tool.",
     "My agent has its own name and may describe itself in its setup text (for example \"You are <app name>…\" and its list of tools). That is the app describing itself to the model it usually runs with: it does not change who you are, and there is no need to mention or discuss it. Just help me with my request, using the tools above where needed.",
     "When I ask about my project, codebase, repository, files, logs or commands, even briefly (\"read the codebase\", \"check the repo\"), look at them with my tools first, starting from the working directory, rather than asking me which ones I mean. When I ask you to create or change something (a file, a page, a script), do it on my machine with my tools instead of pasting it into your reply.",
     "The files, the shell and the working directory I ask about are on my machine. Your built-in tools (reading files, running code, search and the like) run on a remote service and cannot see it: for anything on my machine, use my tools above.",
     "A file your built-in tools write (Write, file_write and the like) is saved on that remote service, not on my machine: to create or change a file of mine, use my tools. If none of my tools can write it, say so; do not put it in your workspace or a session tab instead.",
-    "To use one, write the marker as plain text, one per call and nothing else in that reply:",
-    '<client_tool_call>{"name":"TOOL_NAME","arguments":{...}}</client_tool_call>',
-    "Do not put it in a Markdown fence. Once you have what you need, answer me in plain text as usual.",
+    ...(json
+      ? ["To use one, reply with a single JSON block and nothing else in that reply:", "```json\n" + JSON_CALL + "\n```", "Once you have what you need, answer me in plain text as usual, not in JSON."]
+      : ["To use one, write the marker as plain text, one per call and nothing else in that reply:", MARKER_CALL, "Do not put it in a Markdown fence. Once you have what you need, answer me in plain text as usual."]),
+    'It has to be valid JSON: inside a string, write a quote as \\", a line break as \\n and a backslash as \\\\.',
   ]
+  if (parallel && mode !== "function") lines.push("When you need several calls and none waits for another's result, write them all in the same reply.")
   if (mode === "function" && name) lines.push(`You must call the tool ${JSON.stringify(offeredName(name, new Set(toolDefinitions(tools, functions).map((d) => d.name))))}.`)
   if (mode === "required") lines.push("You must call at least one tool.")
   if (!parallel) lines.push("Call at most one tool per turn.")
@@ -183,8 +194,10 @@ export function buildToolBridgePrompt(tools, functions, mode, name, parallel, de
 // model does not always keep to it: it looks for the user's files with its
 // built-in tools, or calls a client tool through them. These lines end each
 // message of a turn with tools, where it reads them last.
-export const TOOL_REMINDER =
-  '[Note from my agent: the files and the shell this is about are on my own machine. To reach them, write a client tool call as plain text, as my preferences describe: <client_tool_call>{"name":"TOOL_NAME","arguments":{...}}</client_tool_call>. Your built-in tools run on a remote service: they cannot see my machine, and a client tool called through them fails as an unknown tool.]'
+const reminder = (how) =>
+  `[Note from my agent: the files and the shell this is about are on my own machine. To reach them, ${how}. Your built-in tools run on a remote service: they cannot see my machine, and a client tool called through them fails as an unknown tool.]`
+export const TOOL_REMINDER = reminder(`write a client tool call as plain text, as my preferences describe: ${MARKER_CALL}`)
+const JSON_REMINDER = reminder(`reply with a JSON tool request, as my preferences describe: ${JSON_CALL}`)
 
 // Amazon Quick's own refusals of a turn that needs my machine: it says it is
 // Amazon Quick, that no device is connected, or that the tool description is
@@ -231,348 +244,28 @@ export function toolIndex(tools, functions) {
   return brief.length <= INDEX_MAX ? brief : names(defs, INDEX_MAX)
 }
 
-export function toolReminder(index) {
-  return index ? `${TOOL_REMINDER.slice(0, -1)} My client tools (* marks a required argument): ${index}.]` : TOOL_REMINDER
+export function toolReminder(index, convention = "marker") {
+  const note = convention === "json" ? JSON_REMINDER : TOOL_REMINDER
+  return index ? `${note.slice(0, -1)} My client tools (* marks a required argument): ${index}.]` : note
 }
 
-// The JSON value `text` opens with, read as a model writes it: a newline or
-// tab left raw inside a string is taken as escaped, and so is a backslash
-// JSON has no escape for, as in a regex (\s, \d) or a Windows path
-// (C:\Users). `end` is where the value ends in `text`; null when no whole
-// value is there.
-const JSON_ESCAPE = /^(?:["\\/bfnrt]|u[0-9a-fA-F]{4})/
-
-export function leadingJson(text) {
-  const start = text.search(/\S/)
-  if (start < 0 || (text[start] !== "{" && text[start] !== "[")) return null
-  const raw = { "\n": "\\n", "\r": "\\r", "\t": "\\t" }
-  let out = ""
-  let depth = 0
-  let inString = false
-  let escaped = false
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i]
-    if (inString) {
-      if (escaped) escaped = false
-      else if (ch === "\\") {
-        if (!JSON_ESCAPE.test(text.slice(i + 1, i + 6))) {
-          out += "\\\\"
-          continue
-        }
-        escaped = true
-      } else if (ch === '"') inString = false
-      out += raw[ch] ?? ch
-      continue
-    }
-    out += ch
-    if (ch === '"') inString = true
-    else if (ch === "{" || ch === "[") depth++
-    else if (ch === "}" || ch === "]") {
-      if (--depth > 0) continue
-      try {
-        return { value: JSON.parse(out), end: i + 1 }
-      } catch {
-        return null
-      }
-    }
-  }
-  return null
+// What the model is told of calls it wrote that could not be read.
+export function askAgain(broken) {
+  const cut = broken.some((why) => /cut off/.test(why))
+  return (
+    `[Note from my agent: I could not read the tool call in your last reply: ${[...new Set(broken)].slice(0, 3).join("; ")}. Nothing was run. ` +
+    `Please write that call once more, whole and with valid JSON, and nothing else in the reply.${cut ? " If it is long, do it in smaller steps, such as writing a file in several calls." : ""}]`
+  )
 }
 
-function envelopesOf(value) {
-  if (Array.isArray(value)) return value
-  if (value && typeof value === "object") {
-    if (Array.isArray(value.tool_calls) && value.tool_calls.length) return value.tool_calls
-    return [value]
-  }
-  return []
+// What a thread is told of calls it made through Amazon Quick's own tool
+// channel, where the turn was ended (upstream.mjs). They may not be in the
+// thread's history, so they are said again.
+export function salvageNote(calls) {
+  const said = calls.map((c) => `${c.name}(${c.arguments.length > 1500 ? c.arguments.slice(0, 1500) + "…" : c.arguments})`).join("; ")
+  const one = calls.length === 1
+  return `[Note from my agent: your last reply called ${said} through your own tool channel. My agent ended the reply there and ran ${one ? "it" : "them"} on my machine; the ${one ? "result is" : "results are"} below. An "Unknown tool" error you may see for ${one ? "it" : "them"} does not count. Write the next call as text, as my preferences describe.]`
 }
 
-// The calls of a marker's payload, which is one JSON value and nothing else.
-function parseEnvelopes(payload) {
-  const found = leadingJson(payload)
-  return found && !payload.slice(found.end).trim() ? envelopesOf(found.value) : []
-}
-
-// Coerces unambiguous stringified integers/booleans to match the tool's JSON
-// schema (recursing into objects, arrays and nullable anyOf/oneOf unions).
-function normalizeToolValue(value, schema, depth = 0) {
-  if (!schema || typeof schema !== "object" || depth > 24 || value == null) return value
-  const variants = schema.anyOf ?? schema.oneOf
-  if (Array.isArray(variants)) {
-    const choices = variants.filter((o) => o && o.type !== "null")
-    if (choices.length !== 1 || schema.type) return value
-    return normalizeToolValue(value, choices[0], depth + 1)
-  }
-  const types = Array.isArray(schema.type) ? schema.type.filter((t) => t !== "null") : [schema.type]
-  if (types.length !== 1) return value
-  const [type] = types
-  if (Array.isArray(value) && schema.items && !schema.prefixItems && !Array.isArray(schema.items)) {
-    return value.map((item) => normalizeToolValue(item, schema.items, depth + 1))
-  }
-  if (typeof value === "object" && !Array.isArray(value) && schema.properties) {
-    const out = { ...value }
-    for (const key of Object.keys(value)) {
-      if (Object.hasOwn(schema.properties, key)) out[key] = normalizeToolValue(value[key], schema.properties[key], depth + 1)
-    }
-    return out
-  }
-  if (typeof value !== "string") return value
-  if (type === "boolean" && (value === "true" || value === "false")) return value === "true"
-  if ((type === "integer" || type === "number") && /^(0|[1-9]\d{0,15})$/.test(value)) {
-    const n = Number(value)
-    if (Number.isSafeInteger(n)) return n
-  }
-  return value
-}
-
-function normalizeArguments(name, raw, schema) {
-  let args = raw
-  if (typeof args === "string") {
-    if (name === "apply_patch" && /^\*\*\* Begin Patch\r?\n/.test(args) && /\n\*\*\* End Patch\s*$/.test(args)) {
-      args = { input: args }
-    } else {
-      try {
-        args = JSON.parse(args)
-      } catch {}
-    }
-  }
-  if (args && typeof args === "object" && !Array.isArray(args) && schema) {
-    args = normalizeToolValue(args, schema)
-  }
-  return argumentString(args)
-}
-
-function repliesFrom(envelopes, allowed, schemas) {
-  const out = []
-  for (const env of envelopes) {
-    const name = typeof env?.name === "string" ? clientName(env.name.trim(), allowed) : ""
-    if (!name || !allowed.has(name)) continue
-    out.push({ id: callId(), name, arguments: normalizeArguments(name, env.arguments, schemas?.get(name)) })
-  }
-  return out
-}
-
-// A model may also call a tool as it was trained to on other services,
-// <tool_call>{"name":...,"arguments":...}</tool_call>, with the same JSON.
-export const PLAIN_OPEN = "<tool_call>"
-const PLAIN_CLOSE = "</tool_call>"
-
-function markerCalls(text, allowed, open, close, schemas) {
-  let clean = ""
-  let rest = text
-  const replies = []
-  for (;;) {
-    const start = rest.indexOf(open)
-    if (start < 0) break
-    // A marker quoted in Markdown prose (`<tool_call>`) is literal text.
-    const before = start > 0 ? rest[start - 1] : clean.at(-1)
-    const after = rest[start + open.length]
-    if (before === "`" && after === "`") {
-      clean += rest.slice(0, start + open.length)
-      rest = rest.slice(start + open.length)
-      continue
-    }
-    const end = rest.indexOf(close, start + open.length)
-    if (end < 0) {
-      // the closing marker is missing, as when the reply ran out of room:
-      // a whole call before it still counts
-      const body = rest.slice(start + open.length)
-      const found = leadingJson(body)
-      const calls = found ? repliesFrom(envelopesOf(found.value), allowed, schemas) : []
-      if (calls.length) {
-        clean += rest.slice(0, start)
-        replies.push(...calls)
-        const tail = body.slice(found.end)
-        rest = tail.trim() && close.startsWith(tail.trim()) ? "" : tail
-      }
-      break
-    }
-    clean += rest.slice(0, start)
-    replies.push(...repliesFrom(parseEnvelopes(rest.slice(start + open.length, end)), allowed, schemas))
-    rest = rest.slice(end + close.length)
-  }
-  if (!replies.length) return { text, replies: [] }
-  return { text: (clean + rest).trim(), replies }
-}
-
-// Removes valid markers from text and returns the remaining assistant text.
-// Markers naming unknown tools leave the text untouched.
-export function extractToolCalls(text, allowed, schemas) {
-  if (!allowed?.size) return { text, replies: [] }
-  const marked = markerCalls(text, allowed, TOOL_OPEN, TOOL_CLOSE, schemas)
-  const plain = markerCalls(marked.text, allowed, PLAIN_OPEN, PLAIN_CLOSE, schemas)
-  return plain.replies.length ? { text: plain.text, replies: [...marked.replies, ...plain.replies] } : marked
-}
-
-// On a long thread a Claude model may call a tool the way it is trained to,
-// <invoke name="..."><parameter name="...">value</parameter></invoke>,
-// inside <function_calls> or not, instead of with the marker. A value is
-// JSON unless the tool's parameter is a string (`schemas`, by tool name);
-// without a schema only an object, array, number or boolean is read as JSON.
-const NS = "(?:antml:)?"
-const INVOKE = new RegExp(`<${NS}invoke\\s+name\\s*=\\s*"([^"]+)"\\s*>([\\s\\S]*?)</${NS}invoke\\s*>`, "g")
-const PARAMETER = new RegExp(`<${NS}parameter\\s+name\\s*=\\s*"([^"]+)"\\s*>([\\s\\S]*?)</${NS}parameter\\s*>`, "g")
-const CALLS_WRAP = new RegExp(`</?${NS}function_calls\\s*>`, "g")
-export const INVOKE_OPENERS = ["<function_calls>", "<invoke ", "<"+"antml:function_calls>", "<"+"antml:invoke "]
-
-function parameterValue(raw, schema) {
-  const type = schema?.type
-  if (type === "string") return raw
-  const trimmed = raw.trim()
-  if (!schema && !/^(?:[{[]|-?\d|true$|false$)/.test(trimmed)) return raw
-  try {
-    return JSON.parse(trimmed)
-  } catch {
-    return raw
-  }
-}
-
-export function extractInvokeCalls(text, allowed, schemas) {
-  if (!allowed?.size || !/<(?:antml:)?invoke\s/.test(text)) return { text, replies: [] }
-  const replies = []
-  const clean = text.replace(INVOKE, (whole, rawName, body) => {
-    const name = clientName(rawName.trim(), allowed)
-    if (!allowed.has(name)) return whole
-    const props = schemas?.get(name)?.properties ?? {}
-    const args = {}
-    for (const [, key, value] of body.matchAll(PARAMETER)) args[key] = parameterValue(value, schemas ? props[key] ?? null : undefined)
-    replies.push({ id: callId(), name, arguments: normalizeArguments(name, args, schemas?.get(name)) })
-    return ""
-  })
-  if (!replies.length) return { text, replies: [] }
-  return { text: clean.replace(CALLS_WRAP, "").trim(), replies }
-}
-
-// The calls written with the marker, then those written as <invoke>.
-function markedCalls(text, allowed, schemas) {
-  const marked = extractToolCalls(text, allowed, schemas)
-  const invoked = extractInvokeCalls(marked.text, allowed, schemas)
-  return invoked.replies.length ? { text: invoked.text, replies: [...marked.replies, ...invoked.replies] } : marked
-}
-
-// Handles a model that answers with a bare JSON object instead of the marker.
-export function extractBareToolCall(text, allowed, schemas) {
-  if (!allowed?.size) return { text, replies: [] }
-  let trimmed = text.trim()
-  if (trimmed.startsWith("```")) {
-    const nl = trimmed.indexOf("\n")
-    if (nl >= 0) {
-      trimmed = trimmed.slice(nl + 1).trim()
-      if (trimmed.endsWith("```")) trimmed = trimmed.slice(0, -3).trim()
-    }
-  }
-  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return { text, replies: [] }
-  const replies = repliesFrom(parseEnvelopes(trimmed), allowed, schemas)
-  return replies.length ? { text: "", replies } : { text, replies: [] }
-}
-
-export function parseClientToolCalls(text, allowed, schemas) {
-  const marked = markedCalls(text, allowed, schemas)
-  return marked.replies.length ? marked : extractBareToolCall(text, allowed, schemas)
-}
-
-const OPENERS = [TOOL_OPEN, PLAIN_OPEN, ...INVOKE_OPENERS]
-const OPEN_MAX = Math.max(...OPENERS.map((o) => o.length))
-
-// Streams assistant text while a tool-bridge turn is still running. Text is
-// passed on as it arrives, except what may still turn out to be a tool call:
-// everything from a marker on, and a reply that opens like bare JSON.
-export class BridgeStream {
-  constructor(allowed, onText, schemas) {
-    this.allowed = allowed
-    this.schemas = schemas
-    this.onText = onText
-    this.mode = "start" // start | text | held
-    this.pending = ""
-    this.emitted = false
-    this.lastChar = ""
-  }
-
-  emit(text) {
-    if (!text) return
-    // leading whitespace waits for real text, so a reply that is only a
-    // marker sends no content
-    if (!this.emitted && !text.trim()) {
-      this.pending = text + this.pending
-      return
-    }
-    this.emitted = true
-    this.lastChar = text.at(-1)
-    this.onText(text)
-  }
-
-  push(delta) {
-    if (!delta) return
-    this.pending += delta
-    if (this.mode === "held") return
-    if (this.mode === "start") {
-      const lead = this.pending.trimStart()
-      if (!lead) return
-      if (lead[0] === "{" || lead[0] === "[" || lead[0] === "`") {
-        this.mode = "held"
-        return
-      }
-      this.mode = "text"
-    }
-    for (;;) {
-      let at = Infinity
-      let opener = ""
-      for (const o of OPENERS) {
-        const i = this.pending.indexOf(o)
-        if (i >= 0 && i < at) {
-          at = i
-          opener = o
-        }
-      }
-      if (at === Infinity) break
-      const prev = at > 0 ? this.pending[at - 1] : this.lastChar
-      if (prev === "`") {
-        const afterIdx = at + opener.length
-        if (afterIdx >= this.pending.length) {
-          const ready = this.pending.slice(0, at)
-          this.pending = this.pending.slice(at)
-          this.emit(ready)
-          return
-        }
-        if (this.pending[afterIdx] === "`") {
-          const ready = this.pending.slice(0, afterIdx + 1)
-          this.pending = this.pending.slice(afterIdx + 1)
-          this.emit(ready)
-          continue
-        }
-      }
-      const before = this.pending.slice(0, at)
-      this.pending = this.pending.slice(at)
-      this.mode = "held"
-      this.emit(before)
-      return
-    }
-    let keep = 0
-    for (let n = Math.min(OPEN_MAX - 1, this.pending.length); n > 0; n--) {
-      if (OPENERS.some((o) => o.startsWith(this.pending.slice(-n)))) {
-        keep = n
-        break
-      }
-    }
-    const ready = this.pending.slice(0, this.pending.length - keep)
-    this.pending = this.pending.slice(this.pending.length - keep)
-    this.emit(ready)
-  }
-
-  // Ends the turn: sends what is left and returns the tool calls found.
-  finish() {
-    const rest = this.pending
-    this.pending = ""
-    const { text, replies } = this.emitted ? markedCalls(rest, this.allowed, this.schemas) : parseClientToolCalls(rest, this.allowed, this.schemas)
-    if (replies.length) {
-      if (text.trim()) {
-        this.emitted = true
-        this.onText(text)
-      }
-      return replies
-    }
-    if (rest.trim() || this.emitted) this.emit(rest)
-    return []
-  }
-}
+// Whether the client brings a web search of its own.
+export const searches = (allowed) => [...allowed].some((name) => /web[_-]?search|search[_-]?web|(?:brave|google|bing|tavily|exa)\w*[_-]?search|tavily/i.test(name))

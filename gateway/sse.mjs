@@ -13,7 +13,11 @@ async function* dataLines(response) {
     while ((end = buffer.indexOf("\n\n")) >= 0) {
       const block = buffer.slice(0, end)
       buffer = buffer.slice(end + 2)
-      for (const line of block.split("\n")) if (line.startsWith("data: ")) yield line.slice(6)
+      for (const line of block.split("\n")) {
+        if (line.startsWith("data: ")) yield line.slice(6)
+        // a comment line: the turn goes on with nothing to show yet
+        else if (line.startsWith(":")) yield ""
+      }
     }
   }
 }
@@ -28,6 +32,7 @@ const usageOf = (u) => ({
 // A streamed chat completion as events:
 //   { type: "reasoning" | "text", text }
 //   { type: "tool", call: { id, name, arguments } }
+//   { type: "waiting" } while nothing is written for long
 //   { type: "done", usage: { input, cached, output, total } }
 //   { type: "error", message }
 // "done" or "error" is always the last one.
@@ -36,6 +41,10 @@ export async function* turnEvents(response) {
   try {
     for await (const data of dataLines(response)) {
       if (data === "[DONE]") break
+      if (!data) {
+        yield { type: "waiting" }
+        continue
+      }
       let chunk
       try {
         chunk = JSON.parse(data)

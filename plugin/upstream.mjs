@@ -22,13 +22,23 @@ const FAILURES = new Set(["error", "session_error", "stream_error", "turn_failed
 // among them): they do not put off the read timeout.
 const NOISE = new Set(["status", "keepalive", "runs_updated", "task_list_update", "title_generated"])
 
+// The address of a personal account's chat carries its token, and a failed
+// dial names the address. An error is shown to the user, written to logs and
+// pasted into bug reports: whatever could sign in is taken out of it first.
+export function redact(message) {
+  return String(message ?? "")
+    .replace(/([?&](?:token|access_token|id_token|refresh_token|code|client_secret)=)[^&\s"'<>]+/gi, "$1[hidden]")
+    .replace(/\b(Bearer\s+)[\w.~+/=-]{8,}/gi, "$1[hidden]")
+    .replace(/\beyJ[\w-]{8,}\.[\w-]+(?:\.[\w-]*)?/g, "[hidden]")
+}
+
 export class UpstreamError extends Error {
   // kind: "handshake" (status is the HTTP status the upgrade got, 0 when
   // unknown), "upstream" (an error event), "too_large" (the frame is over
   // Amazon Quick's size limit), "blocked" (a guardrail), "timeout",
   // "transport"
   constructor(kind, message, status = 0) {
-    super(message)
+    super(redact(message))
     this.kind = kind
     this.status = status
   }
@@ -72,7 +82,8 @@ export function userMessage(session, cfg, input) {
     // an incognito thread stays out of Amazon Quick's chat list and memory
     incognito: !cfg.keepSessions,
   }
-  if (input.thinkingEffort && input.thinkingEffort !== "off") payload.thinking_effort = input.thinkingEffort
+  // "off" is said too: left out, Amazon Quick thinks as much as it likes
+  if (input.thinkingEffort) payload.thinking_effort = input.thinkingEffort
   if (input.attachments?.length) payload.attachments = input.attachments
   return { type: "user_message", payload }
 }
@@ -215,10 +226,23 @@ function errorText(env) {
 
 const present = (v) => v !== undefined && v !== null
 
-// Sends one prompt and resolves with { text, toolCalls, usage }. Text deltas
-// and tool calls are reported through onEvent as they arrive:
+// Sends one prompt and resolves with { text, toolCalls, usage, nativeCalls }.
+// Text deltas and tool calls are reported through onEvent as they arrive:
 // { type: "text" | "reasoning", text } | { type: "tool_call" | "tool_call_update", toolCall }.
-export function chat({ session, cfg, input, signal, onEvent }) {
+//
+// `input.clientCall(name, args)` says whether a call the model made through
+// Amazon Quick's own tool channel is really for a tool of the client's: it
+// returns the call, or null. With `args` left out it says whether the name
+// alone could be one. Amazon Quick has no such tool and would answer "Unknown
+// tool", after which the model writes everything a second time; so the turn
+// is ended there, and the calls come back as `nativeCalls`.
+//
+// `input.strict` takes nothing but a whole reply: one cut off part way fails,
+// and so does one that ran a tool.
+//
+// `onStop` is given a promise when the turn was told to stop: it resolves
+// once Amazon Quick has ended it, and the thread can take the next message.
+export function chat({ session, cfg, input, signal, onEvent, onStop }) {
   const { url, headers, gateway } = dialInfo(session)
   const threadId = String(input.threadId ?? "").trim() || uuid()
   const title = String(input.title ?? "").trim() || titleFor(input.prompt)
@@ -235,8 +259,13 @@ export function chat({ session, cfg, input, signal, onEvent }) {
     let settled = false
     // the turn runs at Amazon Quick: the message went and no end was heard
     let live = false
+    // calls of the client's tools made through Amazon Quick's own channel:
+    // those whose arguments are here, by id, and those still being written
+    const native = new Map()
+    const awaited = new Set()
     let idleTimer = null
     let completeTimer = null
+    let nativeTimer = null
     let pingTimer = null
     let handshakeTimer = null
     let requestTimer = null
@@ -272,10 +301,12 @@ export function chat({ session, cfg, input, signal, onEvent }) {
       } catch {
         return false
       }
-      const timer = setTimeout(close, STOP_SETTLE_MS)
+      let ended
+      onStop?.(new Promise((resolve) => (ended = resolve)))
+      const done = () => (clearTimeout(timer), ended?.(), close())
+      const timer = setTimeout(done, STOP_SETTLE_MS)
       timer.unref?.()
-      const done = () => (clearTimeout(timer), close())
-      ws.onclose = ws.onerror = () => clearTimeout(timer)
+      ws.onclose = ws.onerror = () => (clearTimeout(timer), ended?.())
       ws.onmessage = (event) => {
         for (const env of envelopes(event)) if (env?.type === "message_complete" || TERMINAL.has(env?.type) || FAILURES.has(env?.type)) return done()
       }
@@ -283,7 +314,7 @@ export function chat({ session, cfg, input, signal, onEvent }) {
     }
 
     const cleanup = () => {
-      for (const t of [idleTimer, completeTimer, handshakeTimer, requestTimer]) clearTimeout(t)
+      for (const t of [idleTimer, completeTimer, nativeTimer, handshakeTimer, requestTimer]) clearTimeout(t)
       clearInterval(pingTimer)
       signal?.removeEventListener("abort", onAbort)
       if (!stop()) close()
@@ -303,7 +334,7 @@ export function chat({ session, cfg, input, signal, onEvent }) {
         }
         toolCalls.push({ ...tc })
       }
-      return { text, toolCalls, usage }
+      return { text, toolCalls, usage, nativeCalls: [...native.values()] }
     }
 
     const succeed = () => {
@@ -322,7 +353,36 @@ export function chat({ session, cfg, input, signal, onEvent }) {
     }
 
     // A dropped connection after the reply started still counts as a reply.
-    const dropped = (error) => (text || tools.size ? succeed() : fail(error))
+    const dropped = (error) => ((text || tools.size) && !input.strict ? succeed() : fail(error))
+
+    // Amazon Quick's own tool (a web search, a file it reads) runs on its
+    // side and may take minutes with nothing written: its name is shown with
+    // the thinking, so the turn is seen to move.
+    const named = (tc) => {
+      if (input.strict) return fail(new UpstreamError("upstream", `Amazon Quick ran its tool ${tc.name} where only a written answer is taken`))
+      if (cfg.showQuickTools && tc.name) think(`${thought && !thought.endsWith("\n") ? "\n" : ""}[Quick: ${tc.name}]\n`)
+    }
+
+    // The model step that called the client's tools is over: the turn ends
+    // here, unless another call of the same step is still being written.
+    const endNative = () => {
+      if (native.size && !awaited.size) succeed()
+    }
+    const nativeCall = (id, tc) => {
+      const waited = awaited.delete(id)
+      if (native.has(id)) return
+      let args
+      try {
+        args = JSON.parse(tc.arguments || "{}")
+      } catch {}
+      const call = args && typeof args === "object" ? input.clientCall?.(tc.name, args) : null
+      if (call) native.set(id, call)
+      // a tool of Amazon Quick's own that only shares its name
+      else if (waited) named(tc)
+      // normally the usage of the step or the call's own result comes next
+      clearTimeout(nativeTimer)
+      if (native.size && !awaited.size) nativeTimer = setTimeout(succeed, AFTER_COMPLETE_MS)
+    }
 
     function onAbort() {
       fail(signal.reason instanceof Error ? signal.reason : new DOMException("The request was aborted", "AbortError"))
@@ -422,6 +482,8 @@ export function chat({ session, cfg, input, signal, onEvent }) {
           usage.completion += count(p.output_tokens)
           usage.total = usage.prompt + usage.cacheRead + usage.cacheWrite + usage.completion
           if (typeof p.resolved_model_id === "string") usage.model = p.resolved_model_id
+          // the step is written to its end: no more arguments come
+          if (native.size) succeed()
           return
         }
         case "tool_start": {
@@ -430,10 +492,9 @@ export function chat({ session, cfg, input, signal, onEvent }) {
           const tc = getTool(id, p.tool_name)
           const args = argumentString(p.arguments)
           if (args !== "{}") tc.arguments = args
-          // Amazon Quick's own tool (a web search, a file it reads) runs on
-          // its side and may take minutes with nothing written: its name is
-          // shown with the thinking, so the turn is seen to move
-          if (!known && cfg.showQuickTools && tc.name) think(`${thought && !thought.endsWith("\n") ? "\n" : ""}[Quick: ${tc.name}]\n`)
+          if (known) return
+          if (input.clientCall?.(tc.name)) awaited.add(tc.id)
+          else named(tc)
           return
         }
         case "tool_arguments":
@@ -441,6 +502,7 @@ export function chat({ session, cfg, input, signal, onEvent }) {
           const tc = getTool(toolId(p), p.tool_name)
           if (present(p.arguments)) tc.arguments = argumentString(p.arguments)
           emitOrUpdate(tc)
+          nativeCall(tc.id, tc)
           return
         }
         case "tool_progress": {
@@ -455,6 +517,8 @@ export function chat({ session, cfg, input, signal, onEvent }) {
           tc.result = p.error ? String(p.error) : rawText(p.result)
           tc.status = p.error ? "error" : String(p.status ?? "")
           emitTool(tc)
+          awaited.delete(tc.id)
+          endNative()
           return
         }
         case "tool_error": {
@@ -462,6 +526,8 @@ export function chat({ session, cfg, input, signal, onEvent }) {
           tc.status = "error"
           tc.result = String(p.error || p.message || "")
           emitTool(tc)
+          awaited.delete(tc.id)
+          endNative()
           return
         }
         case "tool_complete": {

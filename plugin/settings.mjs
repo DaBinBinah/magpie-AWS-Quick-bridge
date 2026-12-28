@@ -3,6 +3,7 @@
 
 import { MODES, mapModel } from "./chat.mjs"
 import * as oauth from "./oauth.mjs"
+import { CONVENTIONS } from "./toolbridge.mjs"
 
 export const MODEL_NAMES = { smart: "Quick Smart", fast: "Quick Fast", balanced: "Quick Balanced", auto: "Quick Auto", advanced: "Quick Advanced" }
 
@@ -30,11 +31,21 @@ export function settings(options = {}) {
     workingSessionId: text(options.working_session_id),
     timezone: text(options.timezone, "UTC"),
     locale: text(options.locale, "en-US"),
-    thinkingEffort: ["off", "low", "medium", "high"].includes(effort) ? effort : "",
+    thinkingEffort: ["off", "low", "medium", "high", "max"].includes(effort) ? effort : "",
     keepSessions: options.keep_sessions === true,
-    webSearch: options.web_search === true,
+    // Amazon Quick's own web search: true or false for every request, and
+    // otherwise on where the client brings no search tool of its own
+    webSearch: typeof options.web_search === "boolean" ? options.web_search : null,
+    // how the model is asked to write a tool call
+    toolConvention: CONVENTIONS.includes(options.tool_convention) ? options.tool_convention : "marker",
+    // how many times a tool call that could not be read is asked for again
+    toolRetries: Number.isInteger(options.tool_retries) && options.tool_retries >= 0 ? Math.min(options.tool_retries, 3) : 1,
+    // what is done with a conversation too long for one message: "split" sends it in several, "attach" as a file, "trim" leaves out the oldest
+    longContext: ["split", "attach", "trim"].includes(options.long_context) ? options.long_context : "split",
     // false: every request starts a new thread and sends the whole conversation
     stateful: options.stateful !== false,
+    // false: which thread a conversation has is forgotten when the program ends
+    rememberThreads: options.remember_threads !== false,
     attachments: options.attachments !== false,
     // what a message may weigh; Amazon Quick refuses one somewhat under 64 KB (see frameBytes). 0 sends any size
     maxFrameBytes: Number.isInteger(options.max_frame_bytes) && options.max_frame_bytes >= 0 ? options.max_frame_bytes : 63_000,
@@ -71,7 +82,7 @@ export const model = (id) => ({
   tool_call: true,
   reasoning: true,
   attachment: true,
-  variants: { low: {}, medium: {}, high: {} },
+  variants: { none: {}, low: {}, medium: {}, high: {}, max: {} },
   modalities: { input: ["text", "image"], output: ["text"] },
 })
 

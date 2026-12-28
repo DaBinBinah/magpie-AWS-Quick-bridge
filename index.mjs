@@ -2,11 +2,15 @@
 // and OpenCode. It signs in with Amazon Quick's own desktop OAuth flow and
 // answers chat completions over Amazon Quick's chat WebSocket.
 
-import { MODES, chatCompletions, compose, errorResponse, failureResponse, mapModel, prepare, thinkingEffort, usageBody, usageLimitReply } from "./plugin/chat.mjs"
+import * as calls from "./plugin/calls.mjs"
+import { MODES, chatCompletions, compose, errorResponse, failureResponse, keepThreads, mapModel, prepare, thinkingEffort, usageBody, usageLimitReply } from "./plugin/chat.mjs"
+import * as citations from "./plugin/citations.mjs"
 import { browserSignIn } from "./plugin/login.mjs"
 import * as messages from "./plugin/messages.mjs"
 import * as oauth from "./plugin/oauth.mjs"
+import * as parts from "./plugin/parts.mjs"
 import * as qbs from "./plugin/qbs.mjs"
+import * as review from "./plugin/review.mjs"
 import { accountModels, durationMs, models, settings } from "./plugin/settings.mjs"
 import * as threads from "./plugin/threads.mjs"
 import * as toolbridge from "./plugin/toolbridge.mjs"
@@ -59,6 +63,7 @@ const REGION = {
 const server = async (input, options) => {
   const base = settings(options)
   oauth.setEndpoints({ oidcBase: options?.oidc_base, discoveryUrl: options?.discovery_url, dataPlaneUrl: options?.data_plane_url })
+  keepThreads(base.stateful && base.rememberThreads ? threads.threadsFile("plugin") : "")
   // magpie's switch (the provider's editor) goes over the option of the same name
   const cfg = () => ({ ...base, keepSessions: base.keepSessions || input?.magpie?.option?.(ID, KEEP_SESSIONS) === true })
 
@@ -197,4 +202,4 @@ const server = async (input, options) => {
 export default { id: "magpie-aws-quick-bridge", server }
 
 // for tests
-export const _internal = { settings, durationMs, models, prepare, compose, mapModel, thinkingEffort, usageLimitReply, usageBody, failureResponse, chatCompletions, accountModels, threads, messages, oauth, qbs, toolbridge, upstream, wire }
+export const _internal = { settings, durationMs, models, prepare, compose, mapModel, thinkingEffort, usageLimitReply, usageBody, failureResponse, chatCompletions, accountModels, threads, messages, oauth, qbs, toolbridge: { ...toolbridge, ...calls }, citations, parts, review, upstream, wire }

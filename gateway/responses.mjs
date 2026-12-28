@@ -90,6 +90,7 @@ function tools(list) {
   const out = []
   const custom = new Set()
   const spaces = new Map()
+  let search = false
   const fn = (t, name = t.name) => out.push({ type: "function", function: { name, description: t.description ?? "", parameters: t.parameters ?? { type: "object", properties: {} } } })
   for (const t of Array.isArray(list) ? list : []) {
     if (t?.type === "function" && t.name) fn(t)
@@ -104,9 +105,11 @@ function tools(list) {
       const grammar = typeof t.format?.definition === "string" ? `\n\nThe input follows this ${t.format.syntax ?? ""} grammar:\n${t.format.definition.slice(0, 3000)}` : ""
       out.push({ type: "function", function: { name: t.name, description: (t.description ?? "") + grammar, parameters: INPUT } })
     } else if (t?.type === "local_shell") out.push({ type: "function", function: { name: "local_shell", description: "Runs a command on the user's computer and returns its output.", parameters: SHELL } })
-    // web_search and other tools OpenAI runs itself are not offered
+    // OpenAI's own web search is done by Amazon Quick's
+    else if (/^web_search/.test(t?.type ?? "")) search = true
+    // other tools OpenAI runs itself are not offered
   }
-  return { tools: out, custom, spaces }
+  return { tools: out, custom, spaces, search }
 }
 
 function toolChoice(choice) {
@@ -125,6 +128,7 @@ export function toChat(body, headers) {
     stream_options: { include_usage: true },
   }
   if (offered.tools.length) chat.tools = offered.tools
+  if (offered.search) chat.web_search_options = {}
   const choice = toolChoice(body.tool_choice)
   if (choice) chat.tool_choice = choice
   if (body.parallel_tool_calls === false) chat.parallel_tool_calls = false
